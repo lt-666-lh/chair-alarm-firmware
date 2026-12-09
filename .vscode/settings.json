@@ -1,0 +1,8 @@
+{
+    "idf.currentSetup": "D:\\ESP-IDF\\v5.5.6\\esp-idf",
+    "idf.flashType": "UART",
+    "idf.portWin": "COM7",
+    "idf.adapterTargetName": "esp32c3",
+    "C_Cpp.intelliSenseEngine": "default",
+    "idf.port": "COM7"
+}

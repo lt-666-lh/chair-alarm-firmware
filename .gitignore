@@ -1,0 +1,25 @@
+# ESP-IDF build output
+build/
+sdkconfig
+sdkconfig.old
+
+# local editor / tooling state
+.vscode/*
+!.vscode/settings.json
+*.bak
+*.bak-*
+*.bak2
+*.bak3
+
+# local revert snapshots
+_backup_before_revert_*/
+_myedits_*/
+
+# logs
+*.log
+*.err
+!.gitkeep
+
+# python
+__pycache__/
+*.pyc

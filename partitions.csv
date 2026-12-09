@@ -1,0 +1,11 @@
+# 起坐报警器分区表（参考板 4MB Flash，A/B OTA + 事件缓存）
+# 说明: 需求/架构文档的示例里 event_store 为 0x100000（按 8MB Flash 规划），
+#       参考板 U101 实测 4MB，这里把 event_store 缩到 0xE0000（约 896KB，
+#       仍能缓存上千条事件）。量产若换 8MB Flash，可改回 0x100000。
+# Name,       Type, SubType, Offset,   Size,     Flags
+nvs,          data, nvs,     0x9000,   0x6000,
+otadata,      data, ota,     0xf000,   0x2000,
+phy_init,     data, phy,     0x11000,  0x1000,
+ota_0,        app,  ota_0,   0x20000,  0x180000,
+ota_1,        app,  ota_1,   0x1a0000, 0x180000,
+event_store,  data, nvs,     0x320000, 0xE0000,
