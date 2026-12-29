@@ -1,6 +1,6 @@
 # 起坐报警器固件
 
-当前阶段：**NFC / Si522A + ACD 低功耗寻卡**（其余压力、状态机、MQTT、BLE、OTA、电池深睡后续阶段接入）。
+适配 2026-12-21 14:36 起坐报警板。未安装 Si522A 时停止寻卡，断电安装后重启识别。
 
 ## 1. 硬件与连接
 
@@ -8,17 +8,17 @@
 | --- | --- |
 | 主控 | ESP32-C3（ESP-IDF v5.5.6，4MB Flash，160MHz） |
 | NFC 芯片 | Si522A（SPI 模式：Mode 0，8bit，MSB，250kHz） |
-| NFC SCK | GPIO2 |
-| NFC MOSI | GPIO3 |
-| NFC MISO | GPIO10 |
-| NFC CSN | GPIO6 |
-| NFC IRQ | GPIO1（低电平有效；2026-11-09 由 GPIO7 改线，RTC GPIO 可作深睡唤醒源） |
-| NFC RST | GPIO11（试验底板；量产 P101 无复位脚时改 -1，代码自动退化为软复位） |
-| 压力 ADC | GPIO4 / ADC1_CH4（FSR 薄膜，5 Hz 采样） |
-| 压力阈值中断 | GPIO8（非 RTC，深睡不能用它唤醒） |
-| 蜂鸣器 | **GPIO5**（3 脚有源模块，低电平触发；VCC=3V3，外加 10k 上拉到 3V3）。原定 GPIO7 实测与 Si522A IRQ 复用，会乱响，已换脚 |
-| 按键 | 无（GPIO9=BOOT 不得占用；GPIO2/8 是 strapping） |
-| 串口 | UART0：GPIO21=TX / GPIO20=RX，115200 → USB 转串口 CH343（COM7） |
+| NFC SCK / MOSI / MISO | GPIO7 / GPIO19 / GPIO10 |
+| NFC CSN / IRQ / RST | GPIO6 / GPIO1 / GPIO8，下载复位时 GPIO8 需为高 |
+| 压力 ADC / 供电 / PRS_IRQ | GPIO4 (ADC1_CH4) / GPIO18 低有效 / GPIO5 预留。采样 5Hz，等待 30ms |
+| 电池分压 | GPIO0 (ADC1_CH0)，R6、R14 均为 100kΩ |
+| 有源蜂鸣器 | GPIO2 低电平驱动 Q4 |
+| 按键 | SW1 GPIO3 输入，SW2 EN，SW3 GPIO9 |
+| 串口 | UART0 115200，USB1 D+ 接 GPIO20 (RX)，D- 接 GPIO21 (TX)，使用 3.3V 串口适配器 |
+
+电池供电时仅连接信号线与地。按住 SW3，按下并释放 SW2，再释放 SW3。USB1 只能按串口接线下载。
+首次验证请对照实际电池电压、坐下和离座读数校准。压力换算按 3.3V 供电、R5 47kΩ 和 Q3 基极支路估算。
+测待机功耗时拔掉下载器，在电池端记录空闲、带 NFC、联网和报警各阶段，并覆盖完整心跳周期。
 
 所有引脚只在 `main/board/board_config.h` 里定义，改引脚先改这里。
 
@@ -78,7 +78,7 @@ I (451) chair_nfc: Si522A 版本寄存器 0x37 = 0x92（SPI 通信正常）
 I (521) si522a_acd: 校准命中: GSN=1 K=0x2F G=0x7B (TR 组 1)
 I (674) si522a_acd: ACD 校准完成: GSN=1 K=0x2F 参考场强 C=0x6B（采样 6A 6A 6C 6C 6C 6D）
 I (730) si522a_acd: 已进入 ACD: GSN=1 K=0x2F C=0x6B，轮询间隔 200ms，等待卡片靠近...
-I (10750) chair_nfc: ACD 等待中: IRQ(GPIO7)=1, 累计触发 0 次, 把卡靠近天线即可
+I (10750) chair_nfc: ACD 等待中: IRQ(GPIO1)=1, 累计触发 0 次, 把卡靠近天线即可
 ...
 I (xxxxx) chair_nfc: ACD 中断 #1（kind=1）-> 退出 ACD，进入读卡
 I (xxxxx) chair_nfc: 读卡成功: UID=6A 2B 89 A5 SAK=0x08 类型=MIFARE 1KB
@@ -100,11 +100,9 @@ I (xxxxx) chair_nfc: 读卡成功: UID=6A 2B 89 A5 SAK=0x08 类型=MIFARE 1KB
 
 ## 6. 已知限制 / 后续阶段
 
-- 目前主循环每 20ms 轮询一次 IRQ 引脚与 DivIrq 寄存器；**电池阶段**要改成 GPIO 中断 +
-  `esp_sleep_enable_gpio_wakeup()` + 深睡，ACD 中断作为唤醒源（深睡电流目标 ≤25uA）。
+- 采用自动浅睡、BLE 调制解调器休眠、Wi-Fi 按需联网和 NFC ACD。静音期间关闭蜂鸣器节拍。
 - ACD 校准在每次开机时执行，环境（金属/人体/外壳）变化较大时可增加手动触发重校准。
 - 本阶段只读卡号；M1 块读写、人员绑定（NFC/BLE）后续接入 `binding_flow.c`。
-- 量产 P101 无 RST 脚时把 `BOARD_NFC_RST_GPIO` 改 `-1`，驱动自动退化为软复位。
 
 ## 7. 联网骨架（Wi-Fi / NTP / MQTT，2026-11-17）
 
@@ -160,7 +158,7 @@ I (xxx) report: [MQTT-TX] v1/sc01/SC01-9CCC01612C48/status {... "state":"occupie
 
 | 项 | 值 / 行为 |
 | --- | --- |
-| 引脚 | `BOARD_BUZZER_GPIO` = **GPIO5**，`BOARD_BUZZER_ACTIVE_LOW` = 1 |
+| 引脚 | `BOARD_BUZZER_GPIO` = **GPIO2**，`BOARD_BUZZER_ACTIVE_LOW` = 1 |
 | 模块 | 默认有源（`BOARD_BUZZER_PASSIVE 0`）；无源改 1，走 LEDC 2.7 kHz |
 | 上电 | init 先把脚写成静音电平再设成输出 → 复位不响 |
 | L1 / L2 / L3 | 3 s 一短鸣 / 1.5 s 双短鸣 / 500 ms 响停连续 |

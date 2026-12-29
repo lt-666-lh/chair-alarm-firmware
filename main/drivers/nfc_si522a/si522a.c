@@ -290,7 +290,7 @@ esp_err_t si522a_init(void)
             return err;
         }
 
-        /* 参考板 P101.8 IRQ -> GPIO1：输入 + 上拉，ACD 中断低电平有效 */
+        /* H2.8 IRQ -> GPIO1：输入 + 上拉，ACD 中断低电平有效 */
         gpio_config_t irq_io = {0};
         irq_io.pin_bit_mask = (1ULL << SI522A_PIN_IRQ);
         irq_io.mode = GPIO_MODE_INPUT;
@@ -319,6 +319,11 @@ esp_err_t si522a_init(void)
             return err;
         }
 
+        /* H2 未插模块时避免 MISO 浮空。 */
+        err = gpio_pullup_en(SI522A_PIN_MISO);
+        if (err != ESP_OK) {
+            return err;
+        }
         spi_device_interface_config_t devcfg = {0};
         devcfg.clock_speed_hz = SI522A_SPI_CLOCK_HZ;
         devcfg.mode = 0;            /* CPOL=0, CPHA=0 */

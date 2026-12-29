@@ -14,6 +14,11 @@
 
 #include "app_config.h"
 #include "board_config.h"
+#include "esp_attr.h"
+#include <stdatomic.h>
+#include "esp_rtc_time.h"
+#include "esp_system.h"
+#include "chair_http.h"
 #include "esp_crt_bundle.h"
 #include "esp_http_client.h"
 #include "esp_https_ota.h"
@@ -189,7 +194,7 @@ static esp_err_t query_latest_version(char *out_version, size_t version_len,
              BOARD_OTA_SIGN_PATH, ts_str, nonce, body_hash);
 
     char sig[64];
-    if (hmac_b64(BOARD_DEVICE_SECRET, canonical, sig, sizeof(sig)) != ESP_OK) {
+    if (hmac_b64(app_cfg_device_secret(), canonical, sig, sizeof(sig)) != ESP_OK) {
         ESP_LOGE(TAG, "签名失败");
         return ESP_FAIL;
     }
@@ -297,14 +302,32 @@ static void do_ota(const char *url, const char *new_version)
 
 /* ---------------- 后台任务 ---------------- */
 
+/* 深睡保留检查期限，避免每次压力唤醒都重新查版本。0 表示正在检查。 */
+static RTC_DATA_ATTR atomic_uint s_ota_due_s;
+
+uint32_t ota_sleep_budget_s(void)
+{
+    uint32_t due = s_ota_due_s;
+    uint32_t now = esp_rtc_get_time_us() / 1000000;
+    return due > now ? due - now : 0;
+}
+
+static void ota_wait(uint32_t seconds)
+{
+    s_ota_due_s = esp_rtc_get_time_us() / 1000000 + seconds;
+    vTaskDelay((TickType_t)seconds * configTICK_RATE_HZ);
+    s_ota_due_s = 0;
+}
+
 static void ota_task(void *arg)
 {
     (void)arg;
+    uint32_t first = esp_reset_reason() == ESP_RST_DEEPSLEEP ? ota_sleep_budget_s() : BOARD_OTA_FIRST_DELAY_S;
     ESP_LOGI(TAG, "OTA 任务启动：本地版本 %s，%d 秒后首次检查（每 %d 秒一次），剩余 heap=%u",
-             BOARD_FW_VERSION, BOARD_OTA_FIRST_DELAY_S, BOARD_OTA_CHECK_INTERVAL_S,
+             BOARD_FW_VERSION, (int)first, BOARD_OTA_CHECK_INTERVAL_S,
              (unsigned)esp_get_free_heap_size());
 
-    vTaskDelay(pdMS_TO_TICKS(BOARD_OTA_FIRST_DELAY_S * 1000));
+    ota_wait(first);
 
     for (;;) {
         /* BUG-22：按需 Wi-Fi 下 OTA 必须自己拿网络。
@@ -317,11 +340,15 @@ static void ota_task(void *arg)
         if (wifi_manager_lease_count() > 0) {
             ESP_LOGI(TAG, "OTA：网络正被上报窗口占用（持有 %d），等它结束再查版本",
                      wifi_manager_lease_count());
-            vTaskDelay(pdMS_TO_TICKS(60000));
+            ota_wait(60);
             continue;
         }
+        chair_http_suspend(true);
         if (wifi_manager_acquire() != ESP_OK) {
             ESP_LOGW(TAG, "OTA：Wi-Fi 打不开（未配网？），2 分钟后重试");
+            chair_http_suspend(false);
+            ota_wait(120);
+            continue;
         } else {
             ESP_LOGI(TAG, "OTA 取得网络（租约，持有 %d，空闲堆 %u）", wifi_manager_lease_count(),
                      (unsigned)esp_get_free_heap_size());
@@ -344,7 +371,8 @@ static void ota_task(void *arg)
 
         if (!net_ok) {
             wifi_manager_release();
-            vTaskDelay(pdMS_TO_TICKS(120000));
+            chair_http_suspend(false);
+            ota_wait(120);
             continue;
         }
 
@@ -357,23 +385,26 @@ static void ota_task(void *arg)
                 do_ota(url, version);
                 ESP_LOGE(TAG, "本次升级未完成，5 分钟后重试");
                 wifi_manager_release();
-                vTaskDelay(pdMS_TO_TICKS(300000));
+                chair_http_suspend(false);
+                ota_wait(300);
                 continue;
             }
             ESP_LOGI(TAG, "已是最新版本，无需升级");
             wifi_manager_release();
+            chair_http_suspend(false);
             /* BUG-24：这里原来是 pdMS_TO_TICKS(BOARD_OTA_CHECK_INTERVAL_S * 1000)。
              * pdMS_TO_TICKS 内部还要再乘一次 configTICK_RATE_HZ(1000)，
              * 21600*1000*1000 = 2.16e10 撑爆 uint32 后回绕成 125163520，
              * 于是"6 小时"实际变成 125136 tick ≈ 125 秒 ——
              * 设备每两分钟就开一次网查版本，白白吃掉 3~5% 射频占空比。
              * 直接按 tick 计数：21600 * 1000 = 21,600,000 tick，刚好 6 小时。 */
-            vTaskDelay((TickType_t)BOARD_OTA_CHECK_INTERVAL_S * configTICK_RATE_HZ);
+            ota_wait(BOARD_OTA_CHECK_INTERVAL_S);
         } else {
             /* 网络瞬时故障（刚连上 Wi-Fi 时常见）：2 分钟后重试，不要等 6 小时 */
             ESP_LOGW(TAG, "版本查询失败（%s），2 分钟后重试", esp_err_to_name(qerr));
             wifi_manager_release();
-            vTaskDelay(pdMS_TO_TICKS(120000));
+            chair_http_suspend(false);
+            ota_wait(120);
         }
     }
 }

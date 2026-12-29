@@ -12,6 +12,8 @@
 #pragma once
 
 #include "esp_err.h"
+#include <stdint.h>
+uint32_t ota_sleep_budget_s(void);
 
 /* 启动 OTA 后台任务（立即返回；任务内部等联网+对时） */
 esp_err_t ota_updater_start(void);

@@ -9,7 +9,7 @@
  *   'P' + 4~6 位数字         PIN 鉴权（成功后本次连接内可写其它命令）
  *   'W' + SSID(1~32 字节)    写 WiFi SSID
  *   'K' + 密码(0~64 字节)    写 WiFi 密码（长度受 ATT MTU 限制，默认 <=20）
- *   'E' + 10 位数字          写设备编号（equipmentNumber）
+ *   'E'                     返回 ERR:IDENTITY，身份由生产工具写入
  *   'T' + 12 字节           写阈值：sit_ms, leave_ms, leave_alarm_s, escalate_s,
  *                          sedentary_min, heartbeat_s（各 uint16 小端）
  *   'S'                      保存到 NVS
@@ -31,7 +31,8 @@
 #include <stdint.h>
 #include "esp_err.h"
 
-/** 初始化（在 ble_broadcaster_init() 之后调用） */
+
+bool ble_config_scan_busy(void);
 esp_err_t ble_config_init(void);
 
 /* 登记窗口回调：由 app 层实现，返回 true 表示成功开窗；window_s 为窗口秒数 */

@@ -1,31 +1,8 @@
 /**
  * pressure_fsr.h - RP-L 薄膜压力传感器驱动（起坐报警器主固件）
  *
- * 硬件拓扑（依据原理图 SC-CHAIR-HW-001 与 base.zip 网表核对）:
- *
- *   3.3V -- R102(10k 上拉) -- Q100(SI2302 N-MOS) -- VCC_OUT_TL431
- *                              |                          |
- *                          GPIO19(ADC_PWR_CON)      U102(TL431) + R107(510R)
- *                                                          |
- *                                                       ADC_VCC (实测约 1.70V)
- *                                                          |
- *                                                      R103(10k)
- *                                                          |
- *     P102.2(R_ADC) -- GPIO4 / ADC1_CH4 -- 传感器 RP-L -- P102.1(GND)
- *
- *   无压力: Rs > 10MΩ  -> ADC 读数 ≈ ADC_VCC（约 1700mV）
- *   有压力: Rs 下降     -> ADC 读数下降，V = Vref * Rs / (R103 + Rs)
- *
- * 数据模型（依据厂商《应用手册 V5.0》推荐的 F-C 力-电导线性关系）:
- *   G = 1/Rs（µS），用多点折线把 G 插值成力值；默认锚点来自 RP-L 规格书的
- *   R@F 曲线数字化结果（100g~10kg，插值误差约 ±5%）。
- *   注意 FSR 不是精密测力元件（±5%~±25%），这里给的是"量级估算"。
- *
- * 低功耗:
- *   pressure_read() 每次采样前给模拟支路供电、采完立即断电（duty-cycle），
- *   避免 TL431 支路常开消耗约 1.5mA。
- *   深睡前调用 pressure_deep_sleep_hold()，把 GPIO19 锁在"断电"电平，
- *   否则深睡时引脚浮空、R102 上拉会把模拟支路重新打开（漏电）。
+ * Q2 低电平导通，经 R5 给 H1 压力片供电。R11/C4 滤波后接 GPIO4。
+ * R12/Q3 与压力片并联，反算压力片电导时扣除估计的基极电流。
  */
 #ifndef PRESSURE_FSR_H
 #define PRESSURE_FSR_H
@@ -35,20 +12,6 @@
 
 #include "esp_adc/adc_oneshot.h"
 #include "esp_err.h"
-
-/* 压力采集模拟前端参数（板级实测值，见 board_config.h 说明） */
-#ifndef BOARD_PRESSURE_VREF_MV
-#define BOARD_PRESSURE_VREF_MV        1700    /* ADC_VCC 实测值 */
-#endif
-#ifndef BOARD_PRESSURE_R_PULLUP_OHM
-#define BOARD_PRESSURE_R_PULLUP_OHM   10000   /* R103 */
-#endif
-#ifndef BOARD_PRESSURE_OVERSAMPLE
-#define BOARD_PRESSURE_OVERSAMPLE     32
-#endif
-#ifndef BOARD_PRESSURE_SETTLE_MS
-#define BOARD_PRESSURE_SETTLE_MS      10
-#endif
 
 /* 状态判定阈值（电阻） */
 #define PRESSURE_R_PRESS_OHM          200000.0f  /* Rs < 200kΩ 开始判按压（厂商触发阈值） */
@@ -89,7 +52,7 @@ esp_err_t pressure_init(void);
  */
 esp_err_t pressure_read(pressure_sample_t *out);
 
-/** 直接控制模拟支路电源（高=通电），调试用；正常采样由 pressure_read 自动管理 */
+/** 直接控制模拟支路电源（低=通电），调试用；正常采样由 pressure_read 自动管理 */
 void pressure_power_set(bool on);
 
 /** 判断"有负载"（坐下候选）：G >= BOARD_PRESSURE_PRESS_G_US */
@@ -100,10 +63,10 @@ float pressure_force_from_g_us(float g_us);
 
 const char *pressure_state_name(pressure_state_t state);
 
-/** 深睡前调用：断电 + 锁存 GPIO19 低电平，防止深睡漏电 */
+/** 深睡前调用：断电 + 锁存 GPIO18 高电平，防止深睡漏电 */
 
 
-/** 唤醒后调用：释放 GPIO19 的深睡保持 */
+/** 唤醒后调用：释放 GPIO18 的深睡保持 */
 void pressure_deep_sleep_release(void);
 
 /**

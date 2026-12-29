@@ -18,7 +18,7 @@ extern "C" {
 
 /* ============================ 硬件连接 ============================ */
 /* 引脚统一由 board_config.h 提供（依据参考板原理图 SC-CHAIR-HW-001）：
- * SCK=GPIO2  MOSI=GPIO3  MISO=GPIO10  CS=GPIO6  IRQ=GPIO1  RST=GPIO11
+ * SCK=GPIO7  MOSI=GPIO19  MISO=GPIO10  CS=GPIO6  IRQ=GPIO1  RST=GPIO8
  * 具体引脚以 board_config.h 的 BOARD_NFC_*_GPIO 为准，本文件只做转接，不要在这里写死。
  */
 #include "board_config.h"

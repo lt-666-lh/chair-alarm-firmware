@@ -17,7 +17,7 @@
 
 typedef enum {
     WAKE_CAUSE_COLD = 0,   /* 上电 / 复位 / 看门狗 */
-    WAKE_CAUSE_NFC_IRQ,    /* 深睡中被 Si522A 的 ACD IRQ（GPIO7）唤醒 */
+    WAKE_CAUSE_NFC_IRQ,    /* 深睡中被 Si522A 的 ACD IRQ（GPIO1）唤醒 */
     WAKE_CAUSE_OTHER,
 } wake_cause_t;
 

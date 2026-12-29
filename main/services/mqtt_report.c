@@ -10,12 +10,16 @@
  */
 #include "mqtt_report.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
 #include "board_config.h"
+#include "esp_attr.h"
+#include "esp_rtc_time.h"
+#include "esp_system.h"
 #include "app_config.h"
 #include "battery_adc.h"
 #include "chair_http.h"
@@ -69,23 +73,50 @@ typedef struct {
 static evt_store_t s_q;
 static SemaphoreHandle_t s_lock;
 static TaskHandle_t s_task;
-static volatile bool s_urgent;          /* 报警类事件：下一个窗口立刻开，不等合并 */
+static atomic_bool s_urgent;            /* 新的坐起或报警事件可以立即开窗 */
 static volatile bool s_dirty;           /* 队列有变化，需要落 NVS */
-static volatile bool s_kick;            /* 手动开窗（BLE 命令 M） */
+static atomic_bool s_kick;              /* 手动开窗（BLE 命令 M） */
 static volatile int64_t s_prewarm_hold_us;  /* >0：本次窗口结束后保持连接等报警（A 方案） */
 static bool s_ready;                    /* broker 地址已配置（占位符不算） */
 static uint8_t s_net_state;             /* 0 空闲/1 联网中/2 成功/3 失败 */
 static uint32_t s_last_ok_ts;
-static int64_t s_last_hb_us;            /* 上次心跳（微秒，int64 才不会 71 分钟溢出） */
+static RTC_DATA_ATTR atomic_uint s_last_hb_s;
+static atomic_bool s_window_busy;
 static int64_t s_pending_since_us;      /* 第一条事件入队的时刻，0=队列空（合并窗口起点） */
 static volatile bool s_snap_dirty = true;  /* 状态快照需要重发（状态/报警/级别变了才置位） */
 static int64_t s_next_window_us;        /* 失败退避：这个时刻之前不开窗 */
-static uint32_t s_backoff_s = 3;
+static RTC_DATA_ATTR uint32_t s_backoff_s = 3;
+static RTC_DATA_ATTR atomic_uint s_retry_at_s;
 
 /* 最近一次状态（心跳/快照用，由 app_main 每 200ms 喂一次） */
-static uint8_t s_last_state;
+static atomic_uchar s_last_state;
 static uint8_t s_last_alarm_type;
 static uint8_t s_last_level;
+
+static uint32_t heartbeat_s(void)
+{
+    return s_last_state == 0 ? BOARD_IDLE_HEARTBEAT_S : BOARD_NET_HEARTBEAT_S;
+}
+
+static uint32_t heartbeat_left(void)
+{
+    uint32_t elapsed = (uint32_t)(esp_rtc_get_time_us() / 1000000) - s_last_hb_s;
+    uint32_t period = heartbeat_s();
+    return elapsed < period ? period - elapsed : 0;
+}
+
+static uint32_t q_count(void);
+
+uint32_t mqtt_report_sleep_budget_s(void)
+{
+    if (!s_ready || !s_task || s_window_busy || s_urgent || s_kick || s_dirty) return 0;
+    if (s_retry_at_s) {
+        uint32_t now = esp_rtc_get_time_us() / 1000000;
+        return s_retry_at_s > now ? s_retry_at_s - now : 0;
+    }
+    if (q_count()) return 0;
+    return heartbeat_left();
+}
 
 /* MQTT 运行时 */
 static esp_mqtt_client_handle_t s_client;
@@ -268,10 +299,14 @@ static void q_save(void)
     if (nvs_open_from_partition(EVT_NVS_PART, EVT_NVS_NS, NVS_READWRITE, &h) != ESP_OK) {
         return;
     }
-    if (nvs_set_blob(h, EVT_NVS_KEY, &s_q, sizeof(s_q)) == ESP_OK) {
-        nvs_commit(h);
+    if (xSemaphoreTake(s_lock, portMAX_DELAY) != pdTRUE) {
+        nvs_close(h);
+        return;
+    }
+    if (nvs_set_blob(h, EVT_NVS_KEY, &s_q, sizeof(s_q)) == ESP_OK && nvs_commit(h) == ESP_OK) {
         s_dirty = false;
     }
+    xSemaphoreGive(s_lock);
     nvs_close(h);
 }
 
@@ -303,7 +338,7 @@ static void derive_password(void)
     uint8_t mac[32];
     const mbedtls_md_info_t *info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
     if (info == NULL ||
-        mbedtls_md_hmac(info, (const uint8_t *)BOARD_DEVICE_SECRET, strlen(BOARD_DEVICE_SECRET),
+        mbedtls_md_hmac(info, (const uint8_t *)app_cfg_device_secret(), strlen(app_cfg_device_secret()),
                         (const uint8_t *)s_dev, strlen(s_dev), mac) != 0) {
         s_pw[0] = 0;
         return;
@@ -688,31 +723,36 @@ static int64_t s_t_mark;
         s_t_mark = _n; \
     } while (0)
 
+static void report_platform_status(bool heartbeat)
+{
+#if BOARD_ENABLE_HTTP_REPORT
+    bool occupied = (s_last_state == 1) || (s_last_state == 2 && s_last_alarm_type == 2);
+    esp_err_t err = chair_http_report_now(occupied ? "occupied" : "empty", "ONLINE",
+                                          battery_percent(), heartbeat);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "后台状态同步失败（%s），下一窗口再试", esp_err_to_name(err));
+    }
+#endif
+}
+
 static bool do_window(void)
 {
     s_t_all = esp_timer_get_time();
     s_t_mark = s_t_all;
     uint32_t pending = q_count();
-    bool hb_due = (esp_timer_get_time() - (int64_t)s_last_hb_us) >= (int64_t)BOARD_NET_HEARTBEAT_S * 1000000;
+    bool hb_due = heartbeat_left() == 0;
     ESP_LOGI(TAG, "开网窗口：待发 %lu 条，心跳%s（空闲堆 %u，最大块 %u）", (unsigned long)pending,
              hb_due ? "到期" : "未到", (unsigned)esp_get_free_heap_size(),
              (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
 
-    /* BUG-23：OTA 正在用网时让路，别两个 TLS 一起 setup */
-    if (wifi_manager_lease_count() > 0) {
-        ESP_LOGI(TAG, "网络被 OTA 占着（持有 %d），本窗口稍后再开", wifi_manager_lease_count());
-        s_net_state = 0;
-        return false;
-    }
-
+    /* 独占 TLS，允许和手表 UDP 共用同一条 Wi-Fi 连接。 */
+    chair_http_suspend(true);
     if (!net_up()) {
+        chair_http_suspend(false);
         s_net_state = 3;          /* net_up 失败时自己已经归还租约 */
         return false;
     }
     WIN_MARK("net+sntp");
-
-    /* 窗口内只允许一条 TLS：先把 HTTP 后台任务按住 */
-    chair_http_suspend(true);
 
     /* 静默窗口：没有待发事件、心跳未到、状态也没变 —— 这个窗口里没有任何东西要
      * 通过 MQTT 说。开 MQTT 光 TLS 握手就 2 s、等 PUBACK 再 1.4 s，纯属烧电。
@@ -722,29 +762,21 @@ static bool do_window(void)
     uint32_t sent = 0;
 
     if (!mqtt_wanted) {
-        ESP_LOGI(TAG, "静默窗口：无事件/未到心跳/状态未变，跳过 MQTT，只发 HTTP");
-#if BOARD_ENABLE_HTTP_REPORT
-        {
-            bool still_seated = (s_last_state == 1) ||
-                                (s_last_state == 2 && s_last_alarm_type == 2);
-            const char *presence = still_seated ? "occupied" : "empty";
-            esp_err_t herr = chair_http_report_now(presence, "ONLINE", battery_percent());
-            if (herr != ESP_OK) {
-                ESP_LOGW(TAG, "后台状态同步失败（%s），下一窗口再试", esp_err_to_name(herr));
-            }
-        }
-#endif
-        chair_http_suspend(false);
+        ESP_LOGI(TAG, "静默窗口：跳过 MQTT，检查 HTTP 是否需要同步");
+        report_platform_status(false);
         wifi_manager_release();
+        chair_http_suspend(false);
         ESP_LOGI(TAG, "窗口计时: 静默窗口全程 %d ms",
                  (int)((esp_timer_get_time() - s_t_all) / 1000));
         return true;
     }
 
-    esp_mqtt_client_handle_t c = mqtt_open();
-    if (c == NULL) {
-        chair_http_suspend(false);
+    s_client = mqtt_open();
+    if (s_client == NULL) {
+        ESP_LOGI(TAG, "MQTT 连接失败，继续同步后台设备状态");
+        report_platform_status(false);
         wifi_manager_release();
+        chair_http_suspend(false);
         s_net_state = 3;
         return false;
     }
@@ -829,7 +861,7 @@ static bool do_window(void)
                  "\"固件\":\"%s\"%s}",
                  s_dev, hbuf, hdetail, BOARD_FW_VERSION, hbatt);
         mqtt_publish(s_topic_hb, hb, 0, 0);
-        s_last_hb_us = esp_timer_get_time();
+        s_last_hb_s = esp_rtc_get_time_us() / 1000000;
     }
     WIN_MARK("heartbeat");
 
@@ -840,21 +872,11 @@ static bool do_window(void)
     WIN_MARK("close-mqtt");
 
     /* 4) HTTP 状态同步 */
-#if BOARD_ENABLE_HTTP_REPORT
-    {
-        bool still_seated = (s_last_state == 1) ||
-                            (s_last_state == 2 && s_last_alarm_type == 2);
-        const char *presence = still_seated ? "occupied" : "empty";
-        esp_err_t herr = chair_http_report_now(presence, "ONLINE", battery_percent());
-        if (herr != ESP_OK) {
-            ESP_LOGW(TAG, "后台状态同步失败（%s），下一窗口再试", esp_err_to_name(herr));
-        }
-    }
-#endif
+    report_platform_status(hb_due);
     WIN_MARK("http-post");
 
-    chair_http_suspend(false);
     wifi_manager_release();
+    chair_http_suspend(false);
     WIN_MARK("rf-off");
     ESP_LOGI(TAG, "窗口计时: 全程 %d ms（射频开着这么久，按 100mA 折算 %d.%02d mAh）",
              (int)((esp_timer_get_time() - s_t_all) / 1000),
@@ -893,26 +915,31 @@ static void mqtt_task(void *arg)
         }
         int64_t now = esp_timer_get_time();
         uint32_t pending = q_count();
-        bool hb_due = (now - s_last_hb_us) >= (int64_t)BOARD_NET_HEARTBEAT_S * 1000000;
-        bool batch_due = (pending > 0) && (s_pending_since_us > 0) &&
-                         (now - s_pending_since_us) >= (int64_t)BOARD_NET_BATCH_S * 1000000;
+        bool hb_due = heartbeat_left() == 0;
+        bool batch_due = s_retry_at_s || ((pending > 0) && (s_pending_since_us > 0) &&
+                         (now - s_pending_since_us) >= (int64_t)BOARD_NET_BATCH_S * 1000000);
         bool ready_time = now >= s_next_window_us;
-        bool want = (s_urgent && pending > 0) || batch_due || hb_due || s_kick;
+        bool immediate = (s_urgent && pending > 0) || s_kick;
 
-        if (want && ready_time) {
-            bool ok = do_window();
+        if (immediate || (ready_time && (batch_due || hb_due))) {
+            s_window_busy = true;
             s_urgent = false;
             s_kick = false;
+            bool ok = do_window();
             if (!ok) {
+                if (s_last_state == 0 && s_backoff_s < 120) s_backoff_s = 120;
+                s_retry_at_s = esp_rtc_get_time_us() / 1000000 + s_backoff_s;
                 s_next_window_us = esp_timer_get_time() + (int64_t)s_backoff_s * 1000000;
-                s_backoff_s = (s_backoff_s < 60) ? s_backoff_s * 2 : 60;
-                if (s_backoff_s > 60) {
-                    s_backoff_s = 60;
+                s_backoff_s *= 2;
+                if (s_backoff_s > BOARD_NET_HEARTBEAT_S) {
+                    s_backoff_s = BOARD_NET_HEARTBEAT_S;
                 }
             } else {
+                s_retry_at_s = 0;
                 s_next_window_us = esp_timer_get_time() + (int64_t)BOARD_NET_COOLDOWN_MS * 1000;
             }
             q_save();
+            s_window_busy = false;
             continue;
         }
 
@@ -955,6 +982,12 @@ esp_err_t mqtt_report_init(void)
         ESP_LOGW(TAG, "event_store 分区初始化失败: %s", esp_err_to_name(err));
     }
     q_load();
+    if (s_retry_at_s) {
+        uint32_t now = esp_rtc_get_time_us() / 1000000;
+        if (s_retry_at_s > now) {
+            s_next_window_us = esp_timer_get_time() + (s_retry_at_s - now) * 1000000LL;
+        }
+    }
     if (s_q.count > 0) {
         s_pending_since_us = esp_timer_get_time();   /* 断电容积：开机立刻算窗口起点 */
     }
@@ -971,7 +1004,7 @@ esp_err_t mqtt_report_init(void)
     snprintf(s_topic_cmd, sizeof(s_topic_cmd), "chair/%s/%s/cmd", BOARD_MQTT_ORG, s_dev);
     snprintf(s_topic_ack, sizeof(s_topic_ack), "chair/%s/%s/ack", BOARD_MQTT_ORG, s_dev);
 
-    s_last_hb_us = esp_timer_get_time();
+    if (esp_reset_reason() != ESP_RST_DEEPSLEEP) s_last_hb_s = esp_rtc_get_time_us() / 1000000;
     s_net_state = 0;
     s_ready = (strstr(BOARD_MQTT_URI, "BROKER_HOST") == NULL);
     if (!s_ready) {
@@ -987,7 +1020,7 @@ esp_err_t mqtt_report_init(void)
              BOARD_MQTT_URI, BOARD_MQTT_ORG, s_dev, (unsigned long)q_count());
 
     /* 上电事件：让后台知道设备起来了（离线排队，随下一个窗口发出） */
-    mqtt_report_event(MQTT_EVT_POWER_ON, 0);
+    if (esp_reset_reason() != ESP_RST_DEEPSLEEP) mqtt_report_event(MQTT_EVT_POWER_ON, 0);
     return ESP_OK;
 }
 
@@ -1008,8 +1041,10 @@ void mqtt_report_event(mqtt_evt_t evt, uint32_t dur)
     r.up = (uint32_t)(esp_timer_get_time() / 1000000);
     q_push(&r);
 
-    /* 报警类：立刻开窗，不等 45 s 合并 */
+    /* 坐起和报警事件立刻开窗，普通事件继续合并。 */
     switch (evt) {
+    case MQTT_EVT_SIT_DOWN:
+    case MQTT_EVT_STAND_UP:
     case MQTT_EVT_LEAVE_ALARM:
     case MQTT_EVT_SEDENTARY_ALARM:
     case MQTT_EVT_ALARM_ESCALATE:

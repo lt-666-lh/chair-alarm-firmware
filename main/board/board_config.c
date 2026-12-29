@@ -7,7 +7,7 @@ static const char *TAG = "board";
 void board_config_print(void)
 {
     ESP_LOGI(TAG, "板级配置: %s (%s)", BOARD_NAME, BOARD_TARGET_CHIP);
-    ESP_LOGI(TAG, "压力: ADC1_CH%d GPIO%d, IRQ GPIO%d, PWR GPIO%d, Vref %dmV, R103 %dΩ",
+    ESP_LOGI(TAG, "压力: ADC1_CH%d GPIO%d, IRQ GPIO%d, PWR GPIO%d, Vref %dmV, R5 %dΩ",
              BOARD_PRESSURE_ADC_CHANNEL, BOARD_PRESSURE_ADC_GPIO,
              BOARD_PRESSURE_IRQ_GPIO, BOARD_PRESSURE_POWER_GPIO,
              BOARD_PRESSURE_VREF_MV, BOARD_PRESSURE_R_PULLUP_OHM);

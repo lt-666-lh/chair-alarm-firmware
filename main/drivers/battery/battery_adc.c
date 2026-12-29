@@ -112,7 +112,7 @@ esp_err_t battery_init(void)
         s_last = m;
         s_first_done = true;
         /* raw / mv_adc 一起打：判断"是没接电池"还是"分压没焊/引脚悬空"全靠这两个数。
-         * 正常 1M+1M 分压：mv_adc ≈ 电池电压的一半（3.7V 电池 → 1.85V）。 */
+         * 正常 100k+100k 分压：mv_adc ≈ 电池电压的一半（3.7V 电池 → 1.85V）。 */
         ESP_LOGI(TAG, "上电电池: raw=%d 抖动=%d mv_adc=%dmV -> %dmV (%d%%) %s",
                  m.raw, m.spread, m.mv_adc, m.mv, m.percent, battery_state_name(m.state));
         if (m.state == BATTERY_STATE_ABSENT) {

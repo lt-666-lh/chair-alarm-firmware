@@ -1,11 +1,11 @@
 /**
  * pressure_fsr.c - RP-L 薄膜压力传感器驱动实现（起坐报警器主固件）
  *
- * 采样链路: 上电(GPIO19 高) -> 等稳定(SETTLE_MS) -> 过采样 32 次 -> 断电
+ * 采样链路: 上电(GPIO18 低) -> 等稳定(SETTLE_MS) -> 过采样 32 次 -> 断电
  *           -> 排序掐头去尾取均值 -> 校准曲线转 mV -> 分压公式算 Rs/G
  *           -> 迟滞判定按压 -> 电导折线插值力值。
  *
- * 采样一次约 15ms，调用周期 200ms（5Hz），满足需求文档 "压力采样 >=4Hz"。
+ * 调用周期 200ms（5Hz），满足需求文档 "压力采样 >=4Hz"。
  */
 
 #include <math.h>
@@ -23,14 +23,6 @@
 #include "pressure_fsr.h"
 
 static const char *TAG = "pressure";
-
-/* 起坐判定用的电导阈值（board_config.h 可覆盖） */
-#ifndef BOARD_PRESSURE_PRESS_G_US
-#define BOARD_PRESSURE_PRESS_G_US 150.0f /* 坐下候选：约 mv<=680mV，对应几公斤级 */
-#endif
-#ifndef BOARD_PRESSURE_LEAVE_G_US
-#define BOARD_PRESSURE_LEAVE_G_US 30.0f  /* 离开：约 mv>=1300mV */
-#endif
 
 #define PRESSURE_ADC_GPIO_MIN 0 /* ESP32-C3 ADC1 只支持 GPIO0~4 */
 #define PRESSURE_ADC_GPIO_MAX 4
@@ -58,11 +50,11 @@ static int s_vref_mv;  /* 实际使用的 ADC_VCC 基准（mV） */
 /* 电源控制                                                            */
 /* ------------------------------------------------------------------ */
 
-/** 模拟支路电源：本板 GPIO19 高电平 = 通电（R102 上拉，默认导通） */
+/** 模拟支路电源：本板 GPIO18 低电平 = 通电（R8 上拉，默认关断） */
 static void pressure_power_apply(bool on)
 {
 #if (BOARD_PRESSURE_POWER_GPIO >= 0)
-    int level = on ? 1 : 0;
+    int level = on ? 0 : 1;
     gpio_set_level((gpio_num_t)BOARD_PRESSURE_POWER_GPIO, level);
 #else
     (void)on;
@@ -88,7 +80,10 @@ static void pressure_gpio_init(void)
         .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_DISABLE,
     };
-    gpio_config(&io);
+    pressure_power_apply(false); /* 先预置关断电平，再使能输出 */
+    ESP_ERROR_CHECK(gpio_config(&io));
+    /* 等待 C4 充电时允许浅睡，但 Q2 必须保持导通。 */
+    ESP_ERROR_CHECK(gpio_sleep_sel_dis(BOARD_PRESSURE_POWER_GPIO));
 #endif
 }
 
@@ -104,7 +99,6 @@ esp_err_t pressure_init(void)
     }
 
     pressure_gpio_init();
-    pressure_power_apply(false); /* 默认断电，防 TL431 支路常开 */
 
     adc_oneshot_unit_init_cfg_t unit_cfg = {
         .unit_id = BOARD_PRESSURE_ADC_UNIT,
@@ -144,7 +138,7 @@ esp_err_t pressure_init(void)
     s_pressed = false;
 
     ESP_LOGI(TAG,
-             "压力驱动就绪: ADC1_CH%d(GPIO%d) R103=%dΩ Vref=%dmV 过采样=%d 稳定=%dms 校准=%s",
+             "压力驱动就绪: ADC1_CH%d(GPIO%d) R5=%dΩ Vref=%dmV 过采样=%d 稳定=%dms 校准=%s",
              (int)BOARD_PRESSURE_ADC_CHANNEL, BOARD_PRESSURE_ADC_GPIO,
              BOARD_PRESSURE_R_PULLUP_OHM, s_vref_mv, BOARD_PRESSURE_OVERSAMPLE,
              BOARD_PRESSURE_SETTLE_MS, s_cali_ok ? "曲线" : "线性");
@@ -193,7 +187,7 @@ esp_err_t pressure_read(pressure_sample_t *out)
         }
     }
 
-    /* 3) 采完立即断电（TL431 支路常开约 1.5mA，必须 duty-cycle） */
+    /* 3) 采完立即断电 */
     pressure_power_apply(false);
 
     if (n == 0) {
@@ -243,13 +237,23 @@ esp_err_t pressure_read(pressure_sample_t *out)
         out->state = PRESSURE_STATE_SHORT;
         out->pressed = false;
         s_pressed = false;
-        return ESP_OK;
+        return ESP_ERR_INVALID_RESPONSE;
     }
 
-    /* 6) 分压反算传感器电阻 Rs = R103 * mv / (Vref - mv) */
-    float r = (float)BOARD_PRESSURE_R_PULLUP_OHM * (float)mv / (float)(vref - mv);
+    /* R5 总电流减去 Q3 基极支路电流，剩余流经 H1。 */
+    float sensor_us = 1e6f * (vref - mv) / (BOARD_PRESSURE_R_PULLUP_OHM * (float)mv);
+    if (mv > BOARD_PRESSURE_Q3_VBE_MV) {
+        sensor_us -= 1e6f * (mv - BOARD_PRESSURE_Q3_VBE_MV) /
+                     (BOARD_PRESSURE_R_BASE_OHM * (float)mv);
+    }
+    if (sensor_us <= 0.0f) {
+        out->state = PRESSURE_STATE_UNLOADED;
+        s_pressed = false;
+        return ESP_OK;
+    }
+    float r = 1e6f / sensor_us;
     out->r_ohm = r;
-    out->g_us = 1000000.0f / r;
+    out->g_us = sensor_us;
 
     /* 7) 按压迟滞：<200kΩ 判按压，>300kΩ 才释放 */
     if (!s_pressed) {

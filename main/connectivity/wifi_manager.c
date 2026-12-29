@@ -5,11 +5,13 @@
 
 #include "app_config.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 
 #include "board_config.h"
+#include "esp_attr.h"
 #include "esp_coexist.h"
 #include "esp_event.h"
 #include "esp_log.h"
@@ -31,28 +33,116 @@ static EventGroupHandle_t s_wifi_events;
 static bool s_started;
 static bool s_stopping;   /* 按需模式主动关网：别把 disconnect 当成掉线去重连 */
 static int s_retry_num;
+static atomic_uchar s_last_ap_channel;
+static atomic_bool s_wifi_held_for_card;
+
+static void poll_card_grace(void);
+
+static const char *wifi_reason_text(uint8_t reason)
+{
+    switch (reason) {
+    case WIFI_REASON_NO_AP_FOUND: return "未找到目标热点";
+    case WIFI_REASON_NO_AP_FOUND_W_COMPATIBLE_SECURITY: return "安全模式不兼容";
+    case WIFI_REASON_NO_AP_FOUND_IN_AUTHMODE_THRESHOLD: return "认证模式未达门限";
+    case WIFI_REASON_NO_AP_FOUND_IN_RSSI_THRESHOLD: return "信号未达门限";
+    case WIFI_REASON_AUTH_EXPIRE: return "认证超时";
+    case WIFI_REASON_AUTH_FAIL: return "认证失败";
+    case WIFI_REASON_ASSOC_FAIL: return "关联失败";
+    case WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT:
+    case WIFI_REASON_HANDSHAKE_TIMEOUT: return "密钥握手超时";
+    case WIFI_REASON_BEACON_TIMEOUT: return "信标超时";
+    default: return "其他断开原因";
+    }
+}
+
+static const char *wifi_auth_text(wifi_auth_mode_t mode)
+{
+    switch (mode) {
+    case WIFI_AUTH_OPEN: return "OPEN";
+    case WIFI_AUTH_WPA2_PSK: return "WPA2-Personal";
+    case WIFI_AUTH_WPA_WPA2_PSK: return "WPA/WPA2-Personal";
+    case WIFI_AUTH_WPA2_ENTERPRISE: return "WPA2-Enterprise";
+    case WIFI_AUTH_WPA3_PSK: return "WPA3-Personal";
+    case WIFI_AUTH_WPA2_WPA3_PSK: return "WPA2/WPA3-Personal";
+    default: return "其他";
+    }
+}
 
 static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data)
 {
     (void)arg;
+    static int64_t connect_started_us;
+    static int64_t associated_us;
+    static int8_t initial_power;
+    static bool limited;
+    static RTC_DATA_ATTR char low_power_ssid[33];
     if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START) {
+        if (s_stopping) {
+            return; /* 配网只扫描，不与 STA 连接争用射频 */
+        }
+        if (limited && esp_wifi_set_max_tx_power(initial_power) == ESP_OK) {
+            limited = false;
+        }
+        if (!limited && low_power_ssid[0] && strcmp(low_power_ssid, app_cfg_wifi_ssid()) == 0 &&
+            esp_wifi_get_max_tx_power(&initial_power) == ESP_OK && initial_power > 44 &&
+            esp_wifi_set_max_tx_power(44) == ESP_OK) {
+            limited = true;
+            ESP_LOGI(TAG, "复用上次连接成功的 11dBm 发射上限");
+        }
+        connect_started_us = esp_timer_get_time();
+        associated_us = 0;
         esp_wifi_connect();
+    } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_CONNECTED) {
+        const wifi_event_sta_connected_t *event = event_data;
+        atomic_store(&s_last_ap_channel, event->channel);
+        associated_us = esp_timer_get_time();
+        ESP_LOGI(TAG, "热点已关联: 信道=%u 认证=%s(%d)，等待 IP",
+                 (unsigned)event->channel, wifi_auth_text(event->authmode), (int)event->authmode);
     } else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED) {
         xEventGroupClearBits(s_wifi_events, WIFI_CONNECTED_BIT);
         if (s_stopping) {
             return;          /* 我们自己关的射频，不是掉线 */
         }
+        connect_started_us = esp_timer_get_time();
+        associated_us = 0;
+        const wifi_event_sta_disconnected_t *event = event_data;
         if (s_retry_num < BOARD_WIFI_MAX_RETRY) {
             s_retry_num++;
-            ESP_LOGW(TAG, "Wi-Fi 断开，第 %d/%d 次重连...", s_retry_num, BOARD_WIFI_MAX_RETRY);
+            /* 认证超时且接收信号足够时，试用 11dBm 降低发射峰值。 */
+            if (event->reason == WIFI_REASON_AUTH_EXPIRE && event->rssi >= -75 &&
+                event->rssi < 0 && !limited && s_retry_num <= 2 &&
+                esp_wifi_get_max_tx_power(&initial_power) == ESP_OK && initial_power > 44 &&
+                esp_wifi_set_max_tx_power(44) == ESP_OK) {
+                limited = true;
+                ESP_LOGI(TAG, "认证超时，尝试 11dBm 发射上限");
+            } else if (limited && s_retry_num >= 3 &&
+                       esp_wifi_set_max_tx_power(initial_power) == ESP_OK) {
+                limited = false;
+                low_power_ssid[0] = 0;
+                ESP_LOGI(TAG, "恢复原发射上限");
+            }
+            ESP_LOGW(TAG, "Wi-Fi 断开 reason=%u(%s) RSSI=%d，重连 %d/%d",
+                     (unsigned)event->reason, wifi_reason_text(event->reason), (int)event->rssi,
+                     s_retry_num, BOARD_WIFI_MAX_RETRY);
             esp_wifi_connect();
         } else {
             xEventGroupSetBits(s_wifi_events, WIFI_FAIL_BIT);
-            ESP_LOGE(TAG, "Wi-Fi 重连失败（已重试 %d 次）", s_retry_num);
+            ESP_LOGE(TAG, "Wi-Fi 重连失败 reason=%u(%s) RSSI=%d",
+                     (unsigned)event->reason, wifi_reason_text(event->reason), (int)event->rssi);
         }
     } else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
-        ESP_LOGI(TAG, "获取 IP: %d.%d.%d.%d", IP2STR(&event->ip_info.ip));
+        if (associated_us > 0 && connect_started_us > 0) {
+            ESP_LOGI(TAG, "获取 IP: %d.%d.%d.%d（Wi-Fi 关联 %dms，DHCP %dms）",
+                     IP2STR(&event->ip_info.ip), (int)((associated_us - connect_started_us) / 1000),
+                     (int)((esp_timer_get_time() - associated_us) / 1000));
+            associated_us = 0;
+        } else {
+            ESP_LOGI(TAG, "获取 IP: %d.%d.%d.%d", IP2STR(&event->ip_info.ip));
+        }
+        /* 关联和 DHCP 完成后，预热等待与上报期间允许射频休眠。 */
+        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_ps(WIFI_PS_MIN_MODEM));
+        snprintf(low_power_ssid, sizeof(low_power_ssid), "%s", limited ? app_cfg_wifi_ssid() : "");
         s_retry_num = 0;
         xEventGroupClearBits(s_wifi_events, WIFI_FAIL_BIT);
         xEventGroupSetBits(s_wifi_events, WIFI_CONNECTED_BIT);
@@ -61,14 +151,13 @@ static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t e
 
 void wifi_manager_poll(void)
 {
+    poll_card_grace();
     static int64_t s_last_kick_us;
     if (!s_started || wifi_manager_is_connected()) {
         return;
     }
-    /* BUG-10：断线回调自己会连续重试 BOARD_WIFI_MAX_RETRY 次；
-     * 只有重试用尽（WIFI_FAIL_BIT 已置位）后这里才接管做无限兜底，
-     * 不跟回调抢着 connect，避免状态机打架、FAIL 位永远置不起来。 */
-    if (s_retry_num < BOARD_WIFI_MAX_RETRY) {
+    /* 最后一次重连仍可能在进行，等断开回调明确置位后再接管。 */
+    if (!(xEventGroupGetBits(s_wifi_events) & WIFI_FAIL_BIT)) {
         return;
     }
     int64_t now = esp_timer_get_time();
@@ -76,8 +165,10 @@ void wifi_manager_poll(void)
         return;
     }
     s_last_kick_us = now;
-    xEventGroupSetBits(s_wifi_events, WIFI_FAIL_BIT);
-    esp_wifi_connect();
+    xEventGroupClearBits(s_wifi_events, WIFI_FAIL_BIT);
+    if (esp_wifi_connect() != ESP_OK) {
+        xEventGroupSetBits(s_wifi_events, WIFI_FAIL_BIT);
+    }
     ESP_LOGW(TAG, "Wi-Fi 重试用尽，后台每 10 秒继续尝试重连");
 }
 
@@ -120,6 +211,7 @@ static esp_err_t wifi_init_once(void)
                                                         &wifi_event_handler, NULL, NULL));
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20));
     wifi_config_t wifi_cfg = {0};
     snprintf((char *)wifi_cfg.sta.ssid, sizeof(wifi_cfg.sta.ssid), "%s", app_cfg_wifi_ssid());
     snprintf((char *)wifi_cfg.sta.password, sizeof(wifi_cfg.sta.password), "%s", app_cfg_wifi_pass());
@@ -144,6 +236,16 @@ esp_err_t wifi_manager_start(void)
     esp_err_t err = wifi_init_once();
     if (err != ESP_OK) {
         return err;
+    }
+    /* 只指定从哪个信道开始扫描，路由器换信道时仍能自动找到。 */
+    const uint8_t channel = atomic_load(&s_last_ap_channel);
+    wifi_config_t config;
+    if (channel != 0 && esp_wifi_get_config(WIFI_IF_STA, &config) == ESP_OK &&
+        config.sta.channel != channel) {
+        config.sta.channel = channel;
+        if (esp_wifi_set_config(WIFI_IF_STA, &config) != ESP_OK) {
+            ESP_LOGW(TAG, "设置 Wi-Fi 首选信道 %u 失败", (unsigned)channel);
+        }
     }
     xEventGroupClearBits(s_wifi_events, WIFI_CONNECTED_BIT | WIFI_FAIL_BIT);
     s_retry_num = 0;
@@ -188,6 +290,7 @@ esp_err_t wifi_manager_set_on(bool on)
 
 static SemaphoreHandle_t s_lease_mutex;
 static int s_lease_cnt;
+static int64_t s_card_grace_until_us;   /* 由网络租约锁保护 */
 
 static void lease_lock(void)
 {
@@ -204,6 +307,27 @@ static void lease_unlock(void)
     if (s_lease_mutex) {
         xSemaphoreGive(s_lease_mutex);
     }
+}
+
+void wifi_manager_set_card_grace(bool enabled)
+{
+    lease_lock();
+    s_card_grace_until_us = enabled ? esp_timer_get_time() + 20000000LL : 0;
+    lease_unlock();
+}
+
+static void poll_card_grace(void)
+{
+    if (!atomic_load(&s_wifi_held_for_card)) {
+        return;
+    }
+    lease_lock();
+    if (s_lease_cnt == 0 && (esp_timer_get_time() >= s_card_grace_until_us ||
+                             !wifi_manager_is_connected())) {
+        atomic_store(&s_wifi_held_for_card, false);
+        wifi_manager_set_on(false);
+    }
+    lease_unlock();
 }
 
 esp_err_t wifi_manager_acquire(void)
@@ -225,6 +349,17 @@ esp_err_t wifi_manager_acquire(void)
     return ESP_OK;
 }
 
+bool wifi_manager_retain_connected(void)
+{
+    lease_lock();
+    bool retained = s_lease_cnt > 0 && wifi_manager_is_connected();
+    if (retained) {
+        s_lease_cnt++;
+    }
+    lease_unlock();
+    return retained;
+}
+
 void wifi_manager_release(void)
 {
     if (s_lease_mutex == NULL) {
@@ -240,7 +375,15 @@ void wifi_manager_release(void)
     s_lease_cnt--;
     int n = s_lease_cnt;
     if (n == 0) {
-        wifi_manager_set_on(false);
+        if (esp_timer_get_time() < s_card_grace_until_us && wifi_manager_is_connected()) {
+            if (!atomic_exchange(&s_wifi_held_for_card, true)) {
+                esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+                ESP_LOGI(TAG, "Wi-Fi 进入刷卡保留期（省电模式）");
+            }
+        } else {
+            atomic_store(&s_wifi_held_for_card, false);
+            wifi_manager_set_on(false);
+        }
     }
     lease_unlock();
     ESP_LOGI(TAG, "网络租约：释放（持有 %d）", n);
@@ -321,6 +464,11 @@ int wifi_manager_scan(wifi_ap_t *out, int max)
                 snprintf(out[i].ssid, sizeof(out[i].ssid), "%s", (const char *)recs[i].ssid);
                 out[i].rssi = recs[i].rssi;
                 out[i].authmode = recs[i].authmode;
+                if (strcmp(out[i].ssid, app_cfg_wifi_ssid()) == 0 && out[i].ssid[0]) {
+                    ESP_LOGI(TAG, "配网扫描命中目标: 信道=%u RSSI=%d dBm 认证=%s(%d)",
+                             (unsigned)recs[i].primary, (int)recs[i].rssi,
+                             wifi_auth_text(recs[i].authmode), (int)recs[i].authmode);
+                }
             }
             found = (int)num;
         }
@@ -329,6 +477,9 @@ int wifi_manager_scan(wifi_ap_t *out, int max)
 
     /* 扫描结束把射频优先级还给共存调度，别让 BLE 一直吃亏 */
     esp_coex_preference_set(ESP_COEX_PREFER_BALANCE);
+    if (was_on && wifi_manager_is_connected()) {
+        ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_ps(WIFI_PS_MIN_MODEM));
+    }
 
     if (!was_on) {
         esp_wifi_stop();
@@ -371,7 +522,6 @@ bool wifi_manager_wait_connected(uint32_t timeout_ms)
     if (!s_started || s_wifi_events == NULL) {
         return false;
     }
-    xEventGroupClearBits(s_wifi_events, WIFI_FAIL_BIT);
     EventBits_t bits = xEventGroupWaitBits(s_wifi_events, WIFI_CONNECTED_BIT | WIFI_FAIL_BIT,
                                            pdFALSE, pdFALSE, pdMS_TO_TICKS(timeout_ms));
     return (bits & WIFI_CONNECTED_BIT) != 0;

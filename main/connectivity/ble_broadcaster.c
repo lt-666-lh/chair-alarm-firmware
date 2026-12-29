@@ -24,7 +24,8 @@ static ble_adv_state_t s_state;      /* 最新状态（同步前也可先缓存�
 static bool s_has_state;
 static uint8_t s_adv_data[17];       /* 厂商 ID(2) + 15 字节 */
 static bool s_adv_running;
-static bool s_connected;
+static volatile bool s_connected;
+static bool s_started;
 static void (*s_sync_hook)(void);
 static void (*s_gap_hook)(struct ble_gap_event *event);
 
@@ -98,7 +99,7 @@ static void start_adv(void)
     }
 
     /* 扫描响应里放设备名 */
-    char name[24];
+    char name[sizeof(BOARD_BLE_NAME_PREFIX) + 15];
     snprintf(name, sizeof(name), "%s%s", BOARD_BLE_NAME_PREFIX, app_cfg_equipment());
     struct ble_hs_adv_fields rsp;
     memset(&rsp, 0, sizeof(rsp));
@@ -172,6 +173,7 @@ esp_err_t ble_broadcaster_init(void)
     /* 发射功率 -12 dBm */
     esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_ADV, ESP_PWR_LVL_N12);
 
+    s_started = true;
     nimble_port_freertos_init(host_task);
     ESP_LOGI(TAG, "BLE 初始化完成（广播模式，厂商 ID 0xFFFF）");
     return ESP_OK;
@@ -198,6 +200,21 @@ void ble_broadcaster_update(const ble_adv_state_t *st)
         s_adv_running = false;
     }
     start_adv();
+}
+
+bool ble_broadcaster_close_idle(void)
+{
+    if (!s_started) return true;
+    if (s_connected || ble_config_scan_busy() || !s_synced) return false;
+    if (ble_gap_adv_active() && ble_gap_adv_stop() != 0) return false;
+    if (s_connected) return false;
+    if (nimble_port_stop() != 0) return false;
+    s_synced = false;
+    s_adv_running = false;
+    s_started = false;
+    ESP_ERROR_CHECK(nimble_port_deinit());
+    ESP_LOGI(TAG, "配网窗口结束，蓝牙已关闭");
+    return true;
 }
 
 bool ble_broadcaster_ready(void)

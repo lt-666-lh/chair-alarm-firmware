@@ -15,6 +15,8 @@ extern "C" {
 #endif
 
 /* 报警类型（与 seat_state_machine 的 alarm_type 一致） */
+#define WATCH_ALARM_CALL       3
+void watch_udp_call(void);
 #define WATCH_ALARM_LEAVE      1   /* 离座未归 */
 #define WATCH_ALARM_SEDENTARY  2   /* 久坐 */
 
@@ -27,8 +29,11 @@ void watch_udp_alarm(uint8_t type, uint8_t level);
 /* 升级同一次报警，沿用原事件序号。 */
 void watch_udp_upgrade(uint8_t level);
 
-/* 报警解除（回座 / 离座 / 护工确认）：通知手表收起界面 */
+/* 报警解除（回座或离座）：通知手表收起界面。 */
 void watch_udp_clear(void);
+
+/* 通知手表显示刷卡成功，并解除本设备当前报警。 */
+void watch_udp_card_confirm(void);
 
 /* 当前是否处于报警中（用于日志/诊断） */
 bool watch_udp_is_active(void);

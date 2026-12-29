@@ -3,6 +3,7 @@
  */
 #include "chair_http.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
@@ -49,11 +50,10 @@ static char s_resp[256];
 static uint32_t s_date_ts;
 static volatile int32_t s_latest_pressure = -1; /* 最近一次压力值（g），跨任务读 */
 static volatile bool s_fault;                   /* 传感器链路故障标志（BUG-01） */
-/* BUG-23：MQTT 开网窗口期间暂停 HTTP 后台任务。
- * C3 只有 ~320 KB，一条 mbedtls 会话（IN 16 KB + OUT 4 KB + 握手上下文）就要 20 KB 上下；
- * 两个 TLS 同时 setup 会把堆抽干 → mbedtls_ssl_setup 返回 -0x7F00（ALLOC_FAILED）。
- * 窗口内由 mqtt_report 自己在关 MQTT 之后同步发一条（chair_http_report_now）。 */
-static volatile bool s_suspend;
+/* MQTT、OTA 和 HTTP 后台发送共用此锁，设备一次只打开一个 TLS 会话。 */
+static StaticSemaphore_t s_transport_lock_storage;
+static SemaphoreHandle_t s_transport_lock;
+static atomic_bool s_suspend;
 
 /* ---------------- 离线队列持久化（掉电不丢报警） ----------------
  * 之前队列只在 RAM，掉电后报警全丢。这里把队列快照写进 NVS：
@@ -414,11 +414,15 @@ static int do_http_report(const char *body, const char *ts, const char *nonce, c
                  s_resp[0] ? s_resp : "(空)");
         return status;
     }
+    ESP_LOGI(TAG, "后台响应 HTTP 200: %s", s_resp);
     return 0;
 }
 
 esp_err_t chair_http_init(void)
 {
+    if (s_transport_lock == NULL) {
+        s_transport_lock = xSemaphoreCreateMutexStatic(&s_transport_lock_storage);
+    }
 #if !BOARD_ENABLE_HTTP_REPORT
     ESP_LOGI(TAG, "HTTP 状态上报已关闭：不建任务、不开射频");
     return ESP_OK;
@@ -432,7 +436,6 @@ esp_err_t chair_http_init(void)
     outbox_load();
     ESP_LOGI(TAG, "HTTP 上报就绪: %s%s 设备=%s", BOARD_HTTP_BASE_URL, BOARD_HTTP_SIGN_PATH,
              app_cfg_equipment());
-    ESP_LOGW(TAG, "台架提示：deviceSecret 为 Postman 测试值，正式设备应由平台分配并写入 NVS");
 
     /* 异步上报任务：主循环只入队，TLS 收发放到这里做 */
     if (!s_cmd_lock) {
@@ -475,7 +478,8 @@ static esp_err_t send_item(const report_item_t *it)
         BODY_APPEND(",\"battery\":%d", it->battery);
     }
     if (it->pressure >= 0) {
-        BODY_APPEND(",\"pressure\":%d", (int)it->pressure);
+        int pressure = strcmp(it->presence, "empty") == 0 ? 0 : (int)it->pressure;
+        BODY_APPEND(",\"pressure\":%d", pressure);
     }
     if (s_fault) {
         BODY_APPEND(",\"sensorFault\":1");
@@ -500,7 +504,7 @@ static esp_err_t send_item(const report_item_t *it)
         snprintf(canonical, sizeof(canonical), "POST\n%s\n%s\n%s\n%s",
                  BOARD_HTTP_SIGN_PATH, ts, nonce, body_hash);
         char sig[128];
-        if (hmac_sha256_b64(BOARD_DEVICE_SECRET, canonical, sig, sizeof(sig)) != 0) {
+        if (hmac_sha256_b64(app_cfg_device_secret(), canonical, sig, sizeof(sig)) != 0) {
             ESP_LOGE(TAG, "签名计算失败");
             return ESP_FAIL;
         }
@@ -523,6 +527,33 @@ static esp_err_t send_item(const report_item_t *it)
         break;
     }
     return ESP_FAIL;
+}
+
+/* 同步和后台任务共用这份记录，只有成功的实时状态才重置心跳计时。 */
+static esp_err_t send_live_item(const report_item_t *it, bool heartbeat)
+{
+    static int64_t last_sent_us;
+    static char last_presence[sizeof(it->presence)];
+    static char last_connect[sizeof(it->connect)];
+    static bool last_fault;
+    const bool fault = s_fault;
+    const uint32_t heartbeat_s = BOARD_ENABLE_MQTT_USER_REPORT
+                               ? (strcmp(it->presence, "empty") == 0 ? BOARD_IDLE_HEARTBEAT_S : BOARD_NET_HEARTBEAT_S)
+                               : app_cfg_heartbeat_s();
+    if (!heartbeat && last_sent_us != 0 && fault == last_fault &&
+        strcmp(it->presence, last_presence) == 0 && strcmp(it->connect, last_connect) == 0 &&
+        esp_timer_get_time() - last_sent_us < (int64_t)heartbeat_s * 1000000) {
+        return ESP_ERR_NOT_FINISHED;
+    }
+
+    esp_err_t err = send_item(it);
+    if (err == ESP_OK) {
+        last_sent_us = esp_timer_get_time();
+        memcpy(last_presence, it->presence, sizeof(last_presence));
+        memcpy(last_connect, it->connect, sizeof(last_connect));
+        last_fault = fault;
+    }
+    return err;
 }
 
 /* 节流：状态变化先记"待上报"，由 chair_http_poll() 按最小间隔发出，
@@ -590,12 +621,13 @@ void chair_http_poll(void)
 
 /* 同步上报一条（按需 Wi-Fi 窗口用）：调用者必须先确认网络已连，
  * 并且必须在归还网络租约之前调用，否则请求会随射频下电被掐断。 */
-esp_err_t chair_http_report_now(const char *presence, const char *connect, int battery)
+esp_err_t chair_http_report_now(const char *presence, const char *connect, int battery, bool heartbeat)
 {
 #if !BOARD_ENABLE_HTTP_REPORT
     (void)presence;
     (void)connect;
     (void)battery;
+    (void)heartbeat;
     return ESP_ERR_NOT_SUPPORTED;
 #else
     if (!wifi_manager_is_connected()) {
@@ -610,13 +642,15 @@ esp_err_t chair_http_report_now(const char *presence, const char *connect, int b
     it.battery = (int16_t)battery;
     it.pressure = s_latest_pressure;      /* 力估算（g），-1 表示这轮没有采样 */
     it.ts = 0;                            /* 实时上报不带 ts，后台按接收时间记 */
-    esp_err_t err = send_item(&it);
+    esp_err_t err = send_live_item(&it, heartbeat);
+    if (err == ESP_ERR_NOT_FINISHED) {
+        return ESP_OK;
+    }
     s_last_result = (err == ESP_OK) ? 0 : -1;
     s_last_tx_us = esp_timer_get_time();
     s_tx_once = true;
     if (err == ESP_OK) {
-        ESP_LOGI(TAG, "状态已同步到平台后台: %s/%s（pressure=%d）",
-                 it.presence, it.connect, (int)it.pressure);
+        ESP_LOGI(TAG, "状态已同步到平台后台: %s/%s", it.presence, it.connect);
         /* 刚发的这条比队列里任何同状态都新：把同状态的历史项丢掉，别排着一串重复的 */
         int i = 0;
         while (i < s_count) {
@@ -631,10 +665,7 @@ esp_err_t chair_http_report_now(const char *presence, const char *connect, int b
             }
             i++;
         }
-        if (s_count == 0) {
-            s_head = 0;
-            s_tail = 0;
-        }
+        s_tail = (s_head + s_count) % OUTBOX_CAP;
         s_outbox_dirty = true;
     } else {
         ESP_LOGW(TAG, "同步上报失败: %s", esp_err_to_name(err));
@@ -647,12 +678,13 @@ static void http_worker(void *arg)
 {
     (void)arg;
     for (;;) {
-        if (s_suspend) {
+        if (xSemaphoreTake(s_transport_lock, 0) != pdTRUE) {
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(200));
             continue;
         }
-        /* 网络由 MQTT 上报窗口开/关（wifi_manager 租约）；本任务只在窗口内发。 */
-        if (!wifi_manager_is_connected()) {
+        /* 复用已连上的窗口，并在本次上报完成前保留自己的网络租约。 */
+        if (!wifi_manager_retain_connected()) {
+            xSemaphoreGive(s_transport_lock);
             ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(1000));
             continue;
         }
@@ -665,7 +697,10 @@ static void http_worker(void *arg)
             it.battery = c.battery;
             it.pressure = c.pressure;
             it.ts = time_sync_now_ts();
-            esp_err_t src = send_item(&it);
+            esp_err_t src = send_live_item(&it, false);
+            if (src == ESP_ERR_NOT_FINISHED) {
+                continue;
+            }
             if (src == ESP_ERR_INVALID_STATE) {
                 ESP_LOGW(TAG, "该条被后台拒绝（凭证/注册问题），丢弃：%s/%s", it.presence, it.connect);
             } else if (src != ESP_OK) {
@@ -677,15 +712,23 @@ static void http_worker(void *arg)
         if (!handled) {
             flush_queue_locked();
         }
+        wifi_manager_release();
+        xSemaphoreGive(s_transport_lock);
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(200));
     }
 }
 
-/* BUG-23：MQTT 窗口期间暂停/恢复 HTTP 后台任务（见 s_suspend 注释） */
 void chair_http_suspend(bool on)
 {
-    s_suspend = on;
-    if (!on && s_worker != NULL) {
+    if (on) {
+        xSemaphoreTake(s_transport_lock, portMAX_DELAY);
+        s_suspend = true;
+        return;
+    }
+
+    s_suspend = false;
+    xSemaphoreGive(s_transport_lock);
+    if (s_worker != NULL) {
         xTaskNotifyGive(s_worker);
     }
 }
@@ -744,6 +787,11 @@ esp_err_t chair_http_flush(void)
         return ESP_OK;
     }
     return flush_queue_locked();
+}
+
+bool chair_http_idle(void)
+{
+    return !s_pend_valid && !s_cmd_count && !s_suspend && !s_count;
 }
 
 int chair_http_pending(void)

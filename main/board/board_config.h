@@ -1,15 +1,5 @@
-/**
- * board_config.h - 起坐报警器参考板板级配置（唯一引脚事实来源）
- *
- * 依据: 《起坐报警器原理图说明（引脚校正版）》SC-CHAIR-HW-001 V1.0
- *       《起坐报警器软件依赖与工程路径说明》SC-CHAIR-SW-001 V1.0 第 4 章
- *
- * 注意:
- *  - 量产板不得把 GPIO9(BOOT) 作为压力输入（本方案不使用任何按键）。
- *  - 参考板 P101 为 4x2 排针，只有 VCC/GND/SPI/IRQ，没有独立复位脚。
- *    当前试验底板用的 Si522A 模块 RST 接到 GPIO0（模块自带的 8 针接口），
- *    量产板如把 P101.7 改为模块复位，请把 BOARD_NFC_RST_GPIO 改成对应 GPIO。
- *  - 参考板没有电池电压采样通路，battery_source 必须为 UNSUPPORTED（TC-22）。
+/* 起坐报警器 ESP32-C3FH4，依据 2026-12-21 14:36 PCB。
+ * USB1 的 D+/D- 分别接 UART0 RX/TX，SW3 拉低 GPIO9，SW2 复位。
  */
 #ifndef BOARD_CONFIG_H
 #define BOARD_CONFIG_H
@@ -20,19 +10,16 @@
 #include "hal/adc_types.h"   /* ADC_UNIT_1 / ADC_CHANNEL_4 等类型定义 */
 
 /* ======================== 板级标识 ======================== */
-#define BOARD_NAME                  "chair-alarm-ref-v1.0"
+#define BOARD_NAME                  "chair-alarm-c3-20261221"
 #define BOARD_TARGET_CHIP           "ESP32-C3"
 
 /* ======================== 设备标识 / 上报（SC-01 契约 v1.0） ============== */
 #define BOARD_DEVICE_ID_PREFIX      "SC01"      /* 设备 ID 前缀，后面拼 Wi-Fi STA MAC */
-#define BOARD_FW_VERSION            "0.3.2"
+#define BOARD_FW_VERSION            "0.3.5"
 #define BOARD_SEAT_ZONE             "A-3F-305" /* 台架座位标识 */
 #define BOARD_SEAT_BED              "1"
 
 /* ======================== P0 业务参数（需求 v0.5） ======================== */
-/* 台架测试设备：编号/密钥来自 Postman 测试用例；量产由平台分配、出厂写 NVS，不编进源码 */
-#define BOARD_EQUIPMENT_NUMBER      "5662542512"
-#define BOARD_DEVICE_SECRET         "5YwxZiGnBZ0WsefzqEy_JMoA2eZECHfkT8n3LFYRQQY" /* 平台分配（2026-11-20 更新） */
 /* 机构系统开放接口（base 含网关前缀；签名用业务路径 BOARD_HTTP_SIGN_PATH）
  * 两条通道分工（2026-11-20 修正）：
  *   - MQTT  = 事件流/报警推送（chair/{org}/{dev}/…）
@@ -63,7 +50,6 @@
 #define BOARD_LEAVE_ALARM_S         180     /* 离座未归超时 3 min（可配 10~600） */
 #define BOARD_SEDENTARY_MIN         60     /* 久坐 60 min（可配 30~240） */
 #define BOARD_ALARM_ESCALATE_S      180     /* 无确认每 3 min 升级一级 L1->L3 */
-#define BOARD_ALARM_REARM_AFTER_CONFIRM_S 600  /* 刷卡确认后仍无人回座：10 min 后二次报警（BUG-03） */
 #define BOARD_BINDING_TIMEOUT_S     300     /* 绑定模式 300 s 超时 */
 /* BLE 广播（需求文档附录 B） */
 #define BOARD_ENABLE_BLE            1
@@ -102,7 +88,7 @@
  * 一次窗口里把「状态快照 + 积压事件 + 心跳」全发完，再 disconnect + 关射频。
  *
  * BOARD_MQTT_URI 里的 BROKER_HOST 要换成机构自己的 broker（8883 + TLS）。
- * 用户名 = 设备编号，密码 = Base64(HMAC-SHA256(BOARD_DEVICE_SECRET, 设备编号))，
+ * 用户名 = 设备编号，密码 = Base64(HMAC-SHA256(设备密钥, 设备编号))，
  * 复用上报签名那把密钥，一机一密、不落明文。
  * 明文 1883 不要用：默认这版只接受 mqtts://，uri 写 mqtt:// 会直接不开窗口。 */
 #define BOARD_ENABLE_MQTT_USER_REPORT 1
@@ -116,7 +102,8 @@
 #define BOARD_MQTT_CONNECT_TIMEOUT  8000          /* 单个窗口里等 TLS+CONNACK 的上限 */
 #define BOARD_MQTT_ACK_TIMEOUT_MS   3000          /* 等 PUBACK 的上限，超时就下次补发 */
 #define BOARD_NET_BATCH_S           45            /* 普通事件合并窗口 */
-#define BOARD_NET_HEARTBEAT_S       600           /* 心跳周期（也是最大离线判定基数） */
+#define BOARD_NET_HEARTBEAT_S       600           /* 有人或报警 */
+#define BOARD_IDLE_HEARTBEAT_S      3600          /* 空座：1 小时一次心跳，便于平台/小程序常看到椅子在线 */
 #define BOARD_NET_COOLDOWN_MS       3000          /* 窗口发完后的冷却，避免抖动反复开局 */
 /* 开网后等 DHCP 的上限。手机热点 4~15 s 才给地址，8 s 太短；20 s 又太贵——
  * 一次等满 = 20 s 射频全开 ≈ 0.56 mAh，比一个成功窗口（10 s）还费电。
@@ -129,28 +116,23 @@
 #define BOARD_EVT_QUEUE_LEN         200           /* 离线事件环形队列（NVS event_store 分区） */
 
 /* ======================== 压力采集 ======================== */
-/* P102.2 -> R_ADC -> GPIO4 / ADC1_CH4，R103=10k 上拉到 ADC_VCC */
+/* H1.2 经 R11 到 ADC，Q2 P-MOS 低电平供电，Q3 集电极接 PRS_IRQ。 */
 #define BOARD_PRESSURE_ADC_UNIT     ADC_UNIT_1
-#define BOARD_PRESSURE_ADC_CHANNEL  ADC_CHANNEL_4   /* GPIO4 */
+#define BOARD_PRESSURE_ADC_CHANNEL  ADC_CHANNEL_4
 #define BOARD_PRESSURE_ADC_GPIO     4
-/* UP_ALARM_IRQ 数字阈值中断（TL431/Q101 整形）-> GPIO8
- * 注：GPIO8 同时是 strapping 脚，复位窗口内不得被外力拉低。 */
-#define BOARD_PRESSURE_IRQ_GPIO     8
-/* ADC_PWR_CON -> GPIO19，控制模拟采样支路供电（高电平使能） */
-#define BOARD_PRESSURE_POWER_GPIO   19
-/* 参考板是单路 2 线 FSR；量产 6 点方案需外部多通道 ADC */
+#define BOARD_PRESSURE_IRQ_GPIO     5
+#define BOARD_PRESSURE_POWER_GPIO   18
 #define BOARD_PRESSURE_CHANNEL_COUNT 1
-
-/* 压力采集模拟前端参数（2026-11-11 实测：ADC_VCC≈1700mV；Q100 为 N-MOS 高边
- * 源极跟随 + TL431 需 >=1mA 阴极电流，比标称 2.5V 偏低。换硬件请重新实测并改这里） */
-#define BOARD_PRESSURE_VREF_MV       1700    /* 空载时 ADC 读数 = ADC_VCC */
-#define BOARD_PRESSURE_R_PULLUP_OHM  10000   /* R103 */
+#define BOARD_PRESSURE_VREF_MV       3300    /* Q2 导通时的标称电压 */
+#define BOARD_PRESSURE_R_PULLUP_OHM  47000   /* R5 */
+#define BOARD_PRESSURE_R_BASE_OHM    330000  /* R12 */
+#define BOARD_PRESSURE_Q3_VBE_MV     600     /* 微安级基流下的估计值，待实测 */
 #define BOARD_PRESSURE_OVERSAMPLE    32
-#define BOARD_PRESSURE_SETTLE_MS     10
+#define BOARD_PRESSURE_SETTLE_MS     30     /* (R5 + R11) × C4 ≈ 4.8ms，等待超过 6τ */
 /* 坐起判定阈值：用电导 G=1/Rs（官方应用手册推荐 F-C 力-电导线性关系）。
  * 未受压 G≈0；手掌轻压 ~10µS；人坐下（几公斤级）G 约 300~500µS。 */
-#define BOARD_PRESSURE_PRESS_G_US    150.0f  /* G>=150µS 视为"坐下/有负载"（约 mv<=680mV） */
-#define BOARD_PRESSURE_LEAVE_G_US    30.0f   /* G<=30µS 视为"离开"（约 mv>=1300mV） */
+#define BOARD_PRESSURE_PRESS_G_US    150.0f  /* G>=150µS 视为"坐下/有负载" */
+#define BOARD_PRESSURE_LEAVE_G_US    30.0f   /* G<=30µS 视为"离开" */
 #define BOARD_PRESSURE_FORCE_MAX_G   30000.0f /* 力值外推上限（仅显示用） */
 
 /* 台架实测调参：人会动、压力数值跳变快，判定去抖时间在需求基线(800/500ms)上放宽。
@@ -180,32 +162,23 @@
 #define BOARD_VOFA_PURE              0
 
 /* ======================== NFC / Si522A ======================== */
-#define BOARD_NFC_SCK_GPIO          2
-#define BOARD_NFC_MOSI_GPIO         3
-#define BOARD_NFC_MISO_GPIO         10
+/* H2.3~8：RST、CSN、SCK、MOSI、MISO、IRQ。GPIO8 复位时由 R17 上拉。 */
+#define BOARD_NFC_RST_GPIO          8
 #define BOARD_NFC_CS_GPIO           6
-/* IRQ 必须接 ESP32-C3 的 RTC GPIO（GPIO0~GPIO5）才能作为深睡唤醒源；
- * GPIO6 以上只是普通 GPIO，配 esp_deep_sleep_enable_gpio_wakeup() 会直接返回错误。
- *
- * 现状：IRQ 接 GPIO7（非 RTC 域），因此 BOARD_ENABLE_DEEP_SLEEP 必须保持 0。
- *   历史：2026-11-09 曾计划迁到 GPIO1，板子未改又改回 7。 */
-#define BOARD_NFC_IRQ_GPIO          7       /* P101.8 IRQ，低电平有效（非 RTC，不能做深睡唤醒） */
-/* 试验底板模块 RST 接 GPIO11（2026-11-17 从 GPIO0 改线到此）；量产 P101 无复位脚时改成 -1，驱动会跳过硬复位 */
-#define BOARD_NFC_RST_GPIO          11
+#define BOARD_NFC_SCK_GPIO          7
+#define BOARD_NFC_MOSI_GPIO         19
+#define BOARD_NFC_MISO_GPIO         10
+#define BOARD_NFC_IRQ_GPIO          1
 #define BOARD_NFC_SPI_HOST          SPI2_HOST
 #define BOARD_NFC_SPI_CLOCK_HZ      250000  /* Si522A 支持到 10MHz，先保守用 250kHz */
 #define BOARD_NFC_VERSION_EXPECTED  0x92
 
-/* ======================== 状态提示（无 LED；蜂鸣器接 GPIO5） ================ */
+/* SW1 接 GPIO3。GPIO2 启动时上拉，运行时拉低使 Q4 导通。 */
+#define BOARD_KEY_GPIO              3
 #define BOARD_HAS_STATUS_LED        0
-
-/* 蜂鸣器：3 脚模块（VCC / I/O / GND），丝印"低电平触发"。
- * 接线：VCC->3V3、GND->GND、I/O->GPIO5，外加 10k 上拉到 3V3。
- * 2026-11-21 由 GPIO7 改来：GPIO7 实测被外部电路周期性拉低（探头版串口告警线串扰）。
- * 不要用 GPIO12~17（片内固定接 SPI flash）与 GPIO2/8/9（strapping）。 */
 #define BOARD_HAS_BUZZER            1
-#define BOARD_BUZZER_GPIO           5       /* 2026-11-21 由 GPIO7 改来（GPIO7 被外部周期性拉低） */
-#define BOARD_BUZZER_ACTIVE_LOW     1       /* 丝印"低电平触发"：拉低=响 */
+#define BOARD_BUZZER_GPIO           2
+#define BOARD_BUZZER_ACTIVE_LOW     1
 #define BOARD_BUZZER_PASSIVE        0       /* 0=有源（给电平就响）；1=无源（需 2.7kHz 方波） */
 #define BOARD_BUZZER_PASSIVE_FREQ_HZ 2700
 
@@ -224,36 +197,13 @@
 #define BOARD_BUZZER_ARM_MS             800     /* 报警级别连续保持多久才起响（抗抖） */
 
 /* ======================== 电池 ======================== */
-/* 2026-11-24 接入 523450 1S 锂电（1000mAh / 3.7V）后启用。
- * 采样网络（板上需自行焊好，参考板原来没有 R202 分压）：
- *
- *   电池+ -- 1MΩ --+-- GPIO0 / ADC1_CH0
- *                  |
- *                1MΩ
- *                  |
- *                 GND
- *
- * 分压比 2:1：4.2V 满电 -> 2.1V，落在 12dB 档（约 0~3.1V）量程内。
- * 静态电流 4.2V / 2MΩ = 2.1µA，对 1000mAh 可忽略，所以不用加电源开关。
- *
- * ⚠ GPIO0 在 ESP32-C3 上不是 strapping 脚（C3 的 strapping 是 GPIO2/8/9），
- *   但它与 GPIO1 复用 XTAL_32K_P/N；本工程 RTC 时钟用内部 RC（RTC_CLK_SRC_INT_RC），
- *   不做 32k 晶振输入，所以 GPIO0 可以安全当 ADC 用。上电时被分压拉到 2.1V 也不影响启动。
- * ⚠ 1MΩ+1MΩ 的源阻抗是 500kΩ，远高于 ADC 建议的 <10kΩ，读数会偏低且跳动。
- *   板上并 100nF 到地（电荷缓冲）最有效；只靠软件不能根治，
- *   实测后用 BOARD_BATTERY_MV_SCALE 做线性校正，或把下臂换成 100kΩ 档。 */
-/* 当前参考板（P101）原理图上没有电池电压采样通路：POWER 页只有 TP4056/AO3401A/
- * HT7333-1，BAT+ 后面没有分压支路；base 页也没有 BAT 网络。GPIO0 悬空。
- * 需要另行飞线：BAT+ —100kΩ—┬— GPIO0(ADC1_CH0)，节点 —100kΩ— GND，节点 —100nF— GND。
- * 焊好后再把本宏改回 1，驱动、上报、BLE 状态行都不用动。
- * 当前先开着：读数低于 ABSENT_MV 时按"未接电池"处理，广播 0xFF、HTTP -1、
- * 不发低电事件，只在开机打一条提示，不影响其它功能。 */
+/* R6/R14 均为 100kΩ，C14 对地。保留 ADC 校准，移除旧板分压的实测修正。 */
 #define BOARD_HAS_BATTERY_ADC       1
 #define BOARD_BATTERY_ADC_UNIT      ADC_UNIT_1
 #define BOARD_BATTERY_ADC_CHANNEL   ADC_CHANNEL_0   /* GPIO0 */
 #define BOARD_BATTERY_ADC_GPIO      0
 #define BOARD_BATTERY_DIVIDER_RATIO 2.0f   /* (R_high + R_low) / R_low */
-#define BOARD_BATTERY_MV_SCALE      0.9774f  /* 实测校正：1k/1k 分压、表 4080mV / 固件 4042mV（0.9683 是 1M/1M 时的旧值） */
+#define BOARD_BATTERY_MV_SCALE      1.0f
 #define BOARD_BATTERY_OVERSAMPLE    16
 #define BOARD_BATTERY_PERIOD_S      30     /* 每 30 s 采一次，锂电电压变化很慢 */
 #define BOARD_BATTERY_ABSENT_MV     1500   /* <1500mV 判"没接电池 / 分压没焊" */
@@ -295,10 +245,9 @@
 
 /* ======================== 低功耗（其余开关见文件开头"软件低功耗"段） ======================== */
 #define BOARD_IDLE_SLEEP_MS         1000
-/* 1=读卡后进入深睡，由 NFC IRQ 低电平唤醒；0=常驻轮询（台架调试/抓日志用）。
- * 阶段②（压力坐起判定）需要持续采样压力，暂设 0；阶段③低功耗再改唤醒架构
- * （ESP32-C3 深睡只能被 RTC GPIO0~5 唤醒，压力阈值 IRQ 在 GPIO8，深睡无法直接唤醒）。 */
-#define BOARD_ENABLE_DEEP_SLEEP     0
+/* 仅空座且无待处理事务时允许压力唤醒。 */
+#define BOARD_ENABLE_DEEP_SLEEP     1
+#define BOARD_CONFIG_WINDOW_S       60
 
 /* 编译期拦截：NFC_IRQ 必须落在 RTC GPIO0~GPIO5 上 */
 #if (BOARD_ENABLE_DEEP_SLEEP != 0) && ((BOARD_NFC_IRQ_GPIO < 0) || (BOARD_NFC_IRQ_GPIO > 5))

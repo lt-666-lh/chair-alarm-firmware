@@ -37,6 +37,11 @@ bool wifi_manager_is_on(void);
  * acquire 成功只代表射频已开，还要自己等 IP（wifi_manager_wait_connected）。
  * 成对使用，失败路径也要 release，否则射频一直开着耗电。 */
 esp_err_t wifi_manager_acquire(void);
+/* 仅续持已连上的窗口，不启动射频。成功后调用者也须归还租约。 */
+bool      wifi_manager_retain_connected(void);
+
+/* 在离座或报警后最多保留 20 秒已建立的连接，供刷卡复用。 */
+void      wifi_manager_set_card_grace(bool enabled);
 void      wifi_manager_release(void);
 int       wifi_manager_lease_count(void);
 

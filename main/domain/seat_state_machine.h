@@ -49,17 +49,16 @@ typedef struct {
     uint32_t occupied_total_s;  /* 本次就座累计秒数（含报警后） */
     uint32_t leave_total_s;     /* 本次离座累计秒数 */
     bool fault;             /* 传感器链路故障标志：不占用 state、不覆盖报警（BUG-01） */
-    bool confirmed_alarm;   /* 报警已被护工确认，等待回座；超时会二次报警（BUG-03） */
+    bool confirmed_alarm;   /* 护工已确认，本次坐姿或离座持续期间不再报警 */
 } seat_fsm_t;
 
 void seat_fsm_init(seat_fsm_t *f);
 
 /* 采样更新：loaded=压力判定"有人"；返回本次产生的事件（可能为 NONE） */
 seat_event_t seat_fsm_update(seat_fsm_t *f, bool loaded, uint32_t sit_stable_ms, uint32_t leave_stable_ms,
-                             uint32_t leave_alarm_s, uint32_t sedentary_min, uint32_t escalate_s,
-                             uint32_t rearm_after_confirm_s);
+                             uint32_t leave_alarm_s, uint32_t sedentary_min, uint32_t escalate_s);
 
-/* 护工刷卡确认报警 */
+/* 护工刷卡确认本次离座或当前报警。 */
 seat_event_t seat_fsm_confirm(seat_fsm_t *f);
 
 /* 故障/恢复：只置标志位，不改变 state、不吞掉进行中的报警（BUG-01） */

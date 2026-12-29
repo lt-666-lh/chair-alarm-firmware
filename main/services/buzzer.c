@@ -60,7 +60,7 @@ static const buzzer_step_t PAT_L2[] = {
     { BOARD_BUZZER_BEEP_MS, BOARD_BUZZER_BEEP_MS, 1 },
     { BOARD_BUZZER_BEEP_MS, BOARD_BUZZER_L2_PERIOD_MS - 3 * BOARD_BUZZER_BEEP_MS, 1 },
 };
-/* L3：500 响 / 500 停，连续 */
+/* L3：最后一轮，结束后不再降频或重播。 */
 static const buzzer_step_t PAT_L3[] = {
     { BOARD_BUZZER_L3_ON_MS, BOARD_BUZZER_L3_OFF_MS, 1 },
 };
@@ -189,6 +189,17 @@ static void pat_tick(int64_t now)
     s_phase_end_us = now + (int64_t)s_pat[s_idx].on_ms * 1000;
 }
 
+/* 持有 s_mux 时同步节拍，静音时不唤醒 CPU。 */
+static void sync_tick_locked(void)
+{
+    bool needed = s_pat != NULL || s_test_req_ms || s_stop_req;
+    if (needed && !esp_timer_is_active(s_timer)) {
+        ESP_ERROR_CHECK(esp_timer_start_periodic(s_timer, BOARD_BUZZER_TICK_MS * 1000ULL));
+    } else if (!needed && esp_timer_is_active(s_timer)) {
+        ESP_ERROR_CHECK(esp_timer_stop(s_timer));
+    }
+}
+
 /* 50ms 节拍（esp_timer 任务） */
 static void buzzer_tick_cb(void *arg)
 {
@@ -221,6 +232,7 @@ static void buzzer_tick_cb(void *arg)
         pat_tick(now);
     }
 
+    sync_tick_locked();
     taskEXIT_CRITICAL(&s_mux);
 
     buzz_flush();
@@ -275,6 +287,7 @@ void buzzer_init(void)
         ESP_LOGE(TAG, "GPIO%u 配置失败: %s", (unsigned)BOARD_BUZZER_GPIO, esp_err_to_name(err));
         return;
     }
+    ESP_ERROR_CHECK(gpio_sleep_sel_dis(BOARD_BUZZER_GPIO));
     gpio_set_level(BOARD_BUZZER_GPIO, BUZZ_LEVEL_OFF);
     s_on = false;
 #endif
@@ -284,8 +297,7 @@ void buzzer_init(void)
         .arg = NULL,
         .name = "buzzer",
     };
-    if (esp_timer_create(&targs, &s_timer) != ESP_OK ||
-        esp_timer_start_periodic(s_timer, (uint64_t)BOARD_BUZZER_TICK_MS * 1000) != ESP_OK) {
+    if (esp_timer_create(&targs, &s_timer) != ESP_OK) {
         ESP_LOGE(TAG, "节奏定时器启动失败，蜂鸣器不可用");
         return;
     }
@@ -320,6 +332,10 @@ void buzzer_update(bool occupied, uint32_t occupied_s, uint8_t alarm_level, uint
 
     /* 试鸣期间不改节奏；tick 会在试鸣结束后把报警节奏接回来 */
     if (s_mode == BUZZER_MODE_TEST) {
+        taskEXIT_CRITICAL(&s_mux);
+        return;
+    }
+    if (alarm_level == 3 && s_level == 3) {
         taskEXIT_CRITICAL(&s_mux);
         return;
     }
@@ -367,7 +383,8 @@ void buzzer_update(bool occupied, uint32_t occupied_s, uint8_t alarm_level, uint
             s_alarm_since_us = now;
         }
 
-        bool downgrade = (now - s_alarm_since_us) >= (int64_t)BOARD_BUZZER_DOWNGRADE_S * 1000000;
+        bool downgrade = alarm_level < 3 &&
+                         (now - s_alarm_since_us) >= (int64_t)BOARD_BUZZER_DOWNGRADE_S * 1000000;
 
         if (s_mode != BUZZER_MODE_ALARM || alarm_level != s_level || downgrade != s_downgraded) {
             s_level = alarm_level;
@@ -377,7 +394,7 @@ void buzzer_update(bool occupied, uint32_t occupied_s, uint8_t alarm_level, uint
             if (downgrade) {
                 pat_start(PAT_LOW, PAT_LEN(PAT_LOW), true, BUZZER_MODE_ALARM, now);
             } else if (alarm_level >= 3) {
-                pat_start(PAT_L3, PAT_LEN(PAT_L3), true, BUZZER_MODE_ALARM, now);
+                pat_start(PAT_L3, PAT_LEN(PAT_L3), false, BUZZER_MODE_ALARM, now);
             } else if (alarm_level == 2) {
                 pat_start(PAT_L2, PAT_LEN(PAT_L2), true, BUZZER_MODE_ALARM, now);
             } else {
@@ -386,6 +403,7 @@ void buzzer_update(bool occupied, uint32_t occupied_s, uint8_t alarm_level, uint
         }
     }
 
+    sync_tick_locked();
     taskEXIT_CRITICAL(&s_mux);
 
     buzz_flush();
@@ -406,7 +424,10 @@ void buzzer_test(uint16_t ms)
     if (ms > 3000) {
         ms = 3000;
     }
+    taskENTER_CRITICAL(&s_mux);
     s_test_req_ms = ms;
+    sync_tick_locked();
+    taskEXIT_CRITICAL(&s_mux);
 }
 
 void buzzer_stop(void)
@@ -414,7 +435,10 @@ void buzzer_stop(void)
     if (!s_inited) {
         return;
     }
+    taskENTER_CRITICAL(&s_mux);
     s_stop_req = true;
+    sync_tick_locked();
+    taskEXIT_CRITICAL(&s_mux);
     buzz_apply(false);
 }
 

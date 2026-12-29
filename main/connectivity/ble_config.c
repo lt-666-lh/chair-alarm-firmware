@@ -77,6 +77,12 @@ static wifi_ap_t s_scan_ap[BLE_SCAN_MAX];
 static uint8_t   s_scan_cnt;
 static volatile bool s_scan_done;    /* 扫描已完成，结果等手机重连后用 L 取 */
 static volatile bool s_scan_busy;
+static volatile int64_t s_reconnect_until;
+
+bool ble_config_scan_busy(void)
+{
+    return s_scan_busy || esp_timer_get_time() < s_reconnect_until;
+}
 static void scan_task(void *arg);
 
 /* 截断到不超过 max 字节，且不切断 UTF-8 字符（中文 SSID 不会被砍成半个字） */
@@ -139,6 +145,7 @@ static void scan_task(void *arg)
     s_scan_cnt = (uint8_t)cnt;
     ESP_LOGI(TAG, "独占射频扫描完成：%d 台（等手机重连来取）", cnt);
     s_scan_done = true;
+    s_reconnect_until = esp_timer_get_time() + 30000000LL;
     s_scan_busy = false;
     vTaskDelete(NULL);
 }
@@ -185,15 +192,9 @@ static int handle_write(const uint8_t *data, uint16_t len)
         ack("OK:PASS");
         break;
     }
-    case 'E': {
-        char eq[16] = {0};
-        if (n == 0 || n > 15) { ack("ERR:LEN"); break; }
-        memcpy(eq, p, n);
-        if (app_config_set_equipment(eq) != ESP_OK) { ack("ERR:PARAM"); break; }
-        app_config_save();
-        ack("OK:EQ");
+    case 'E':
+        ack("ERR:IDENTITY");
         break;
-    }
     case 'T': {
         /* 阈值只允许后台下发（MQTT set_thr），护工端没有修改权限。
          * 这里保留命令解析，但一律拒绝，避免网页/小程序绕过权限模型。 */

@@ -50,8 +50,7 @@ static void enter_state(seat_fsm_t *f, seat_state_t s)
 }
 
 seat_event_t seat_fsm_update(seat_fsm_t *f, bool loaded, uint32_t sit_stable_ms, uint32_t leave_stable_ms,
-                             uint32_t leave_alarm_s, uint32_t sedentary_min, uint32_t escalate_s,
-                             uint32_t rearm_after_confirm_s)
+                             uint32_t leave_alarm_s, uint32_t sedentary_min, uint32_t escalate_s)
 {
     if (!f) {
         return SEAT_EV_NONE;
@@ -90,7 +89,7 @@ seat_event_t seat_fsm_update(seat_fsm_t *f, bool loaded, uint32_t sit_stable_ms,
         }
         if (f->state == SEAT_STATE_OCCUPIED) {
             f->occupied_total_s = (uint32_t)((t - f->occupied_since_us) / 1000000);
-            if (sedentary_min > 0 && f->alarm_type != 2 &&
+            if (!f->confirmed_alarm && sedentary_min > 0 && f->alarm_type != 2 &&
                 f->occupied_total_s >= sedentary_min * 60U) {
                 f->alarm_type = 2;
                 f->alarm_level = 1;
@@ -157,19 +156,17 @@ seat_event_t seat_fsm_update(seat_fsm_t *f, bool loaded, uint32_t sit_stable_ms,
         }
         f->leave_since_us = t;
         f->leave_total_s = 0;
+        f->confirmed_alarm = false;
         enter_state(f, SEAT_STATE_LEAVE_PENDING);
         return SEAT_EV_LEAVE;
     }
 
     if (f->state == SEAT_STATE_LEAVE_PENDING) {
         f->leave_total_s = (uint32_t)((t - f->leave_since_us) / 1000000);
-        /* BUG-03：护工刷卡确认后不是"永久放弃"，而是在 rearm_after_confirm_s 后二次报警 */
-        uint32_t need_s = f->confirmed_alarm ? rearm_after_confirm_s : leave_alarm_s;
-        if (need_s > 0 && f->leave_total_s >= need_s) {
+        if (!f->confirmed_alarm && leave_alarm_s > 0 && f->leave_total_s >= leave_alarm_s) {
             f->alarm_type = 1;
             f->alarm_level = 1;
             f->escalate_since_us = t;
-            f->confirmed_alarm = false;
             enter_state(f, SEAT_STATE_ALARM);
             return SEAT_EV_ALARM_LEAVE;
         }
@@ -192,20 +189,20 @@ seat_event_t seat_fsm_update(seat_fsm_t *f, bool loaded, uint32_t sit_stable_ms,
 
 seat_event_t seat_fsm_confirm(seat_fsm_t *f)
 {
-    if (!f || f->state != SEAT_STATE_ALARM) {
+    if (!f || (f->state != SEAT_STATE_ALARM && f->state != SEAT_STATE_LEAVE_PENDING)) {
         return SEAT_EV_NONE;
     }
+    f->confirmed_alarm = true;
+    if (f->state == SEAT_STATE_LEAVE_PENDING) {
+        return SEAT_EV_CONFIRM;
+    }
+    const bool stay_seated = f->alarm_type == 2;
     f->alarm_level = 0;
     f->alarm_type = 0;
     f->escalate_since_us = 0;
-    /* BUG-03/BUG-11：确认后进入"待回座"，并清掉旧的离座计时，避免脏值；
-     * 人一直不回来时由 LEAVE_PENDING 的超时二次报警。 */
-    f->confirmed_alarm = true;
-    f->leave_since_us = now_us();
-    f->leave_total_s = 0;
     f->sit_candidate_us = 0;
     f->leave_candidate_us = 0;
-    enter_state(f, SEAT_STATE_LEAVE_PENDING);
+    enter_state(f, stay_seated ? SEAT_STATE_OCCUPIED : SEAT_STATE_LEAVE_PENDING);
     return SEAT_EV_CONFIRM;
 }
 

@@ -7,7 +7,7 @@
  *   - Wi-Fi 平时是关的（esp_wifi_stop），只有窗口期才开：
  *       报警类事件 -> 立即开窗（目标 ≤3 s 到后台）
  *       普通事件   -> 攒 BOARD_NET_BATCH_S 秒合并成一次连接
- *       心跳       -> 每 BOARD_NET_HEARTBEAT_S 秒一次，一发即关
+ *       心跳       -> 空座 30 分钟，其余 10 分钟，一发即关
  *   - 一个窗口里把「state 快照 + 积压事件 + 心跳」全发完再 disconnect + 关射频。
  *   - HTTP（chair_http.c）只保留给 OTA 用，不再做状态上报。
  */
@@ -39,6 +39,7 @@ typedef enum {
 
 /* 初始化：加载 seq / 环形队列，起上报任务，补一条 power_on */
 esp_err_t mqtt_report_init(void);
+uint32_t mqtt_report_sleep_budget_s(void);
 
 /* 记一条事件并唤醒上报任务（dur：持续秒数，没有就传 0） */
 void mqtt_report_event(mqtt_evt_t evt, uint32_t dur);

@@ -31,6 +31,7 @@ esp_err_t ble_broadcaster_init(void);
 void ble_broadcaster_update(const ble_adv_state_t *st);
 
 bool ble_broadcaster_ready(void);
+bool ble_broadcaster_close_idle(void);
 
 /* 供 ble_config 使用：NimBLE 同步完成时回调（注册 GATT 服务），以及 GAP 事件转发 */
 void ble_broadcaster_set_sync_hook(void (*fn)(void));

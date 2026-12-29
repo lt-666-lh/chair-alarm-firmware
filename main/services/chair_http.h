@@ -27,11 +27,11 @@ void chair_http_poll(void);
 
 /* 同步发一条状态（调用者保证网络已连）。
  * 用途：按需 Wi-Fi 的开网窗口里，在归还网络租约前把状态送到平台后台——
- * 后台列表只认这条 HTTP 接口，MQTT 那条它不看。返回 ESP_OK 表示已成功 POST。 */
-esp_err_t chair_http_report_now(const char *presence, const char *connect, int battery);
+ * 状态已同步或未到下次心跳时返回 ESP_OK。 */
+esp_err_t chair_http_report_now(const char *presence, const char *connect, int battery, bool heartbeat);
 
-/* BUG-23：MQTT 开网窗口期间暂停 HTTP 后台任务（C3 堆不够同时开两个 TLS 会话）。
- * 窗口内需要发状态时直接调 chair_http_report_now()。 */
+/* 独占 TLS 窗口，等待进行中的后台 HTTPS 请求完成。
+ * 同一任务成对调用 true/false；持有期间可同步调用 chair_http_report_now()。 */
 void chair_http_suspend(bool on);
 void chair_http_set_pressure(int pressure);
 
@@ -40,6 +40,7 @@ void chair_http_set_fault(bool fault);
 
 /* 离线队列待发条数 */
 int chair_http_pending(void);
+bool chair_http_idle(void);
 
 /* 最近一次上报结果（0=成功，负数=HTTP 错误码/内部错误，仅调试用） */
 int chair_http_last_result(void);
