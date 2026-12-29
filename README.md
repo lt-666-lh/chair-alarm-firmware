@@ -1,76 +1,92 @@
 # 起坐报警器固件
 
-适配 2026-12-21 14:36 起坐报警板。未安装 Si522A 时停止寻卡，断电安装后重启识别。
+给 2026-12-21 那版起坐报警板写的板端固件。主控是 ESP32-C3，ESP-IDF v5.5.6。板子上挂了一片 FSR 薄膜压力传感器、一颗 Si522A 读卡芯片、一个有源蜂鸣器，外加几个按键。
 
-## 1. 硬件与连接
+平时椅子上有人就压着，人走了之后压力掉下去；如果离座超过 180 秒还没回来，或者一直坐着超过 120 分钟没动弹，就报警。报警没人处理的话每 180 秒升一级（一级 → 二级 → 三级）。护工刷一下卡就能消音，离线的时候按一下 SW1 可以直接呼配套的手表（ESP32-S3-Touch-AMOLED-2.06 那款，另一个仓）。
 
-| 功能 | 引脚 / 参数 |
-| --- | --- |
-| 主控 | ESP32-C3（ESP-IDF v5.5.6，4MB Flash，160MHz） |
-| NFC 芯片 | Si522A（SPI 模式：Mode 0，8bit，MSB，250kHz） |
-| NFC SCK / MOSI / MISO | GPIO7 / GPIO19 / GPIO10 |
-| NFC CSN / IRQ / RST | GPIO6 / GPIO1 / GPIO8，下载复位时 GPIO8 需为高 |
-| 压力 ADC / 供电 / PRS_IRQ | GPIO4 (ADC1_CH4) / GPIO18 低有效 / GPIO5 预留。采样 5Hz，等待 30ms |
-| 电池分压 | GPIO0 (ADC1_CH0)，R6、R14 均为 100kΩ |
-| 有源蜂鸣器 | GPIO2 低电平驱动 Q4 |
-| 按键 | SW1 GPIO3 输入，SW2 EN，SW3 GPIO9 |
-| 串口 | UART0 115200，USB1 D+ 接 GPIO20 (RX)，D- 接 GPIO21 (TX)，使用 3.3V 串口适配器 |
+代码和文档是边做边改的，参数以 `main/` 里的代码为准。有些早期的方案（比如 chair_mqtt.c 那版联网骨架）后来没落地就删掉了，git 历史里还翻得到。
 
-电池供电时仅连接信号线与地。按住 SW3，按下并释放 SW2，再释放 SW3。USB1 只能按串口接线下载。
-首次验证请对照实际电池电压、坐下和离座读数校准。压力换算按 3.3V 供电、R5 47kΩ 和 Q3 基极支路估算。
-测待机功耗时拔掉下载器，在电池端记录空闲、带 NFC、联网和报警各阶段，并覆盖完整心跳周期。
+## 引脚和接线
 
-所有引脚只在 `main/board/board_config.h` 里定义，改引脚先改这里。
+| 功能 | 引脚 | 说明 |
+|---|---|---|
+| 主控 | ESP32-C3 | 4MB Flash，160MHz，ESP-IDF v5.5.6 |
+| 读卡芯片 | Si522A | SPI Mode 0，8bit MSB，250kHz |
+| NFC SCK / MOSI / MISO | GPIO7 / GPIO19 / GPIO10 | |
+| NFC CSN / IRQ / RST | GPIO6 / GPIO1 / GPIO8 | 下载复位时 GPIO8（RST）需要为高 |
+| 压力传感器 ADC | GPIO4（ADC1_CH4） | 5Hz 采样，每次切换后等 30ms |
+| 压力传感器供电 | GPIO18 | 低电平有效 |
+| 压力传感器 PRS_IRQ | GPIO5 | 预留，没用到 |
+| 电池电压分压 | GPIO0（ADC1_CH0） | R6、R14 两个 100kΩ |
+| 有源蜂鸣器 | GPIO2 | 低电平驱动 Q4 |
+| 按键 SW1 / SW2 / SW3 | GPIO3 / EN / GPIO9 | SW1 为输入 |
+| 串口 | UART0，115200 | |
+| USB1 | D+ GPIO20（RX）、D- GPIO21（TX） | 接 3.3V USB 转串口 |
 
-## 2. 目录结构
+所有引脚定义都在 `main/board/board_config.h`，丝印和表里是对得上的。
 
-```
-firmware/
-├── CMakeLists.txt
-├── sdkconfig.defaults
-├── partitions.csv          # nvs / otadata / phy_init / ota_0 / ota_1 / event_store
-├── version.txt             # 0.1.0
-├── main/
-│   ├── CMakeLists.txt
-│   ├── app_main.c          # 初始化 → 版本自检 0x92 → ACD 校准 → 进入 ACD → 中断读卡 → 重新进入 ACD
-│   ├── board/
-│   │   ├── board_config.h  # 板级唯一引脚/参数来源
-│   │   └── board_config.c  # 开机打印板级配置
-│   └── drivers/nfc_si522a/
-│       ├── si522a.h/.c     # Si522A SPI 驱动（寄存器/CRC/REQA/防冲撞/选卡/MIFARE 读写）
-│       ├── si522a_acd.h/.c # ACD 隐藏寄存器、自动校准、进入/退出 ACD、中断解析
-```
+几个容易搞混的地方：
 
-## 3. 构建与烧录
+- **USB1 只做串口下载用**。电池供电的时候，按住 SW3，按下并释放 SW2，再松开 SW3，板子才进下载模式；只插 USB1 不会给电池那侧供电。
+- **上电后先看串口**。Si522A 初始化成功会打印版本和 N9030 相关日志，比如 `0x37=0x92`、`GSN=1 K=0x2F G=0x7B`、`C=0x6B` 这种；ACD 起来之后是每 200ms 一轮轮询。
+- 校准前先量一下实际电池电压，再分别记下人坐着和离开时的压力读数。压力换算按 3.3V 供电估的，里面含了 R5 47kΩ 和 Q3 基极那一路，不放心就自己拿表对一下。
+- 待机功耗要把下载器拔了在电池那侧量，分几个阶段看。
 
-> **路径要求：必须放在纯 ASCII 路径下构建。**
-> ESP-IDF 的 ldgen 会调用 `riscv32-esp-elf-objdump-xespv2p2.exe`，该包装器在中文路径下
-> 会把路径转成乱码（如 `D:/Ŀ/...`）导致 `sections.ld` 生成失败。所以工程真实目录是
-> `D:\chair-alarm\firmware`；`D:\起做报警项目\firmware` 是一个目录联接（junction），
-> 指向同一份文件，两个路径打开看到的内容一致。
+## 编译、烧录
+
+构建路径必须是纯 ASCII。原因挺蠢的：esp-idf 里链接阶段要调 `riscv32-esp-elf-objdump-xespv2p2.exe` 处理 ldgen 的输出，路径里带中文它会乱码然后构建失败。真实目录是 `D:\chair-alarm\firmware`，`D:\起做报警项目\firmware` 只是一个 junction。
+
+仓库自带的 `build.ps1`：
 
 ```powershell
-cd D:\chair-alarm\firmware
-
-.\build.ps1            # 仅编译
-.\build.ps1 -Flash     # 编译并烧录（COM7）
-.\build.ps1 -Monitor   # 编译、烧录并打开串口监视器（Ctrl+] 退出）
+.\build.ps1                # 只编译
+.\build.ps1 -Flash         # 编译并烧录，默认 COM7
+.\build.ps1 -Monitor       # 编译并打开串口监视器
 ```
 
-等价的手动命令：
+不想用脚本就手动：
 
 ```powershell
-$env:IDF_PATH='D:\ESP-IDF\v5.5.6\esp-idf'
-$env:IDF_TOOLS_PATH='D:\ESP-IDF\Espressif'
-$env:IDF_TARGET='esp32c3'
-$env:PYTHONUTF8='1'
+$env:IDF_PATH = 'D:\ESP-IDF\v5.5.6\esp-idf'
+$env:IDF_TOOLS_PATH = 'D:\ESP-IDF\Espressif'
+$env:IDF_TARGET = 'esp32c3'
+$env:PYTHONUTF8 = '1'
 . 'D:\ESP-IDF\v5.5.6\esp-idf\export.ps1'
 cd D:\chair-alarm\firmware
 idf.py --no-ccache build
 idf.py -p COM7 flash monitor
 ```
 
-## 4. 预期串口输出
+`-Monitor` 会顺带烧录然后开监视器，`Ctrl+]` 退出。
+
+## 目录
+
+```
+firmware/
+├── CMakeLists.txt
+├── sdkconfig.defaults
+├── partitions.csv          # nvs / otadata / phy_init / identity / ota_0 / ota_1 / event_store
+├── version.txt
+├── build.ps1  release.cmd  release.ps1
+├── production/             # ChairStation：产线配置工具（站点端、面板、测试）
+├── production_dist/        # 打好的 zip 和 SW1 联调说明
+├── tests/                  # test_sw1.py、test_sleep.py
+└── main/
+    ├── app_main.c
+    ├── board/              # board_config.h 是引脚唯一来源
+    ├── connectivity/       # ble_broadcaster / ble_config / wifi_manager / ota_updater / time_sync / watch_udp
+    ├── domain/             # seat_state_machine.c
+    ├── drivers/
+    │   ├── nfc_si522a/     # si522a.c（SPI + ISO14443A）、si522a_acd.c
+    │   ├── pressure/       # pressure_fsr.c
+    │   └── battery/        # battery_adc.c
+    ├── power/              # wake_manager.c
+    └── services/           # buzzer / chair_http / chair_report / mqtt_report / nfc_identity / app_config
+```
+
+## 串口能看到什么
+
+正常开机大概是这个样：
 
 ```
 I (301) chair_nfc: ==== 起坐报警器固件 - NFC/ACD 部分（ESP32-C3 + Si522A）====
@@ -84,181 +100,96 @@ I (xxxxx) chair_nfc: ACD 中断 #1（kind=1）-> 退出 ACD，进入读卡
 I (xxxxx) chair_nfc: 读卡成功: UID=6A 2B 89 A5 SAK=0x08 类型=MIFARE 1KB
 ```
 
-## 5. ACD 实现要点（移植自 ST STM32F030 demo + 《ACD初始化代码解析 V0.01》）
+`0x37=0x92` 是 Si522A 的版本寄存器，读到 0xB2 一般是隐藏寄存器的复位没做对。校准值跟板子和周围环境有关，换个外壳数字可能就不一样，正常。
 
-- 隐藏寄存器：写 `0x20 = (idx<<2)|0x40` 选中 0F_A…0F_P，再读写 `0x0F`；用完写 `0x20=0x00`
-  复位，否则读 `0x37` 会得到 `0xB2` 而不是 `0x92`。
-- 自动校准：GSN 1~14 × TR 三档 × K 8 档，找 0F_G 落在 `[0x50,0x7F)` 且连续 5 次稳定的组合；
-  再以命中参数采 6 次，去掉最大最小取中间 4 个平均作为参考场强 C。
-- 进入 ACD：清 DivIrq 0x60 → 0F_J=0x55 → A=0x02(200ms) / B=0x88 / C=C / D=0x10 / H=0xFF /
-  I=0x00 / K=K / M=0x01 / O=0x0A → ComIEn=0x80、DivIEn=0xE0 → 0F_J=0x44 → CommandReg=0xB0。
-- 中断：DivIrq bit6(0x40)=ACD 检测到卡；bit5(0x20)=ACD 看门狗超时；读后写回对应位清除。
-- 退出 ACD：CommandReg=0x00；然后**必须重新配置完整 Reader 时序寄存器**
-  （T_MODE=0x80、T_PRESCALER=0xA9、T_RELOAD=0x03E8、MOD_WIDTH=0x26 等，见
-  `si522a_reader_config_a()`），否则收发定时器重装值为 0，有卡也会立刻超时读不到 UID。
-- 干扰抑制：连续 2 次"ACD 触发但读不到 UID"时，用当前实际场强重新设置 C 基准。
+## NFC：Si522A 的 ACD 低功耗寻卡
 
-## 6. 已知限制 / 后续阶段
+读卡用的是 Si522A 的 ACD（Auto Card Detection，自动寻卡）模式，不是一直轮询，这样待机电流能下来。几个关键点：
 
-- 采用自动浅睡、BLE 调制解调器休眠、Wi-Fi 按需联网和 NFC ACD。静音期间关闭蜂鸣器节拍。
-- ACD 校准在每次开机时执行，环境（金属/人体/外壳）变化较大时可增加手动触发重校准。
-- 本阶段只读卡号；M1 块读写、人员绑定（NFC/BLE）后续接入 `binding_flow.c`。
+- 隐藏寄存器里配 ACD 的触发阈值和参考值，上电要做一次自动校准（AutoCalibration）。
+- 进入 ACD 前先清中断、拉高 IRQ，芯片检测到场就通过 IRQ 拉低中断脚叫醒 C3，C3 再去正常寻卡读 UID。
+- 退出 ACD 有专门的命令序列，读卡完再切回去。
+- 环境有干扰时（比如别的读卡器、金属椅子）可以调阈值，或者直接从 ACD 退出来用普通轮询。
 
-## 7. 联网骨架（Wi-Fi / NTP / MQTT，2026-11-17）
+细节都在 `main/drivers/nfc_si522a/si522a_acd.c`，寄存器那串魔数是从手册和 Si522 的参考代码里抠出来的。
 
-本阶段目标：把"Wi-Fi 连上 -> NTP 对时 -> MQTT 连 broker -> 按契约上报 status/event"
-的通道打通；TLS、cmd/cfg 业务处理、NVS 离线队列留到平台信息到位后补。
+## 蜂鸣器
 
-### 7.1 目录与职责
+驱动在 `main/services/buzzer.c`。默认按有源蜂鸣器做（GPIO2 拉低响）；换无源的话把 `BOARD_BUZZER_PASSIVE` 改成 1，走 LEDC，2.7kHz。
 
-| 文件 | 职责 |
+| 场景 | 节奏 |
 |---|---|
-| `main/connectivity/wifi_manager.c` | STA 连接、掉线重连、RSSI 查询；凭据还是占位符时直接跳过 |
-| `main/connectivity/time_sync.c` | SNTP 对时；未同步时用"基准时间 + uptime"兜底，保证 ts 单调 |
-| `main/connectivity/chair_mqtt.c` | esp-mqtt 客户端：URI/client_id/LWT、订阅 `v1/sc01/{dev}/cmd` 与 `/cfg`、publish 接口 |
-| `main/services/chair_report.c` | 按契约组 status/event/alarm JSON；联网直接发，离线入队（32 条），`report_flush()` 补发 |
+| 一级报警 | 响 3 秒，短鸣 |
+| 二级报警 | 每 1.5 秒两声短鸣 |
+| 三级报警 | 每 500ms 响一下停一下 |
+| 久坐（未到报警） | 每 10 分钟三声短鸣 |
+| 报警一直没人处理 | 连响 5 分钟后改成每 30 秒一声短鸣 |
+| 刷卡 | 200ms 内静音 |
+| BLE 命令 `B` 或 `B<毫秒>` | 试鸣 50~3000ms，回 `OK:BUZ` |
 
-主题（契约 v1.0）：`v1/sc01/{dev}/status`（retain）、`/event`、`/alarm` 上行；
-`/cmd`、`/cfg` 下行；{dev} = `SC01-` + Wi-Fi STA MAC（实机 `SC01-9CCC01612C48`）。
+`Q` 状态串第 11 段 `buz` 表示当前是否在响（1 响着，0 静音）。节奏是单独的 50ms esp_timer 推进的，不挂在 200ms 主循环上，免得开 Wi-Fi、OTA、读卡的时候把报警音卡断；临界区里只改 `want_on`，GPIO/LEDC 的写操作放在外面。
 
-### 7.2 需要填的配置（`main/board/board_config.h`）
+## 联网和上报
 
-```c
-#define BOARD_WIFI_SSID             "YOUR_WIFI_SSID"      /* TODO: 台架 Wi-Fi（2.4GHz） */
-#define BOARD_WIFI_PASSWORD         "YOUR_WIFI_PASSWORD"  /* TODO */
-#define BOARD_MQTT_BROKER_URI       "mqtt://broker.emqx.io:1883"  /* 或 mqtt://PC_IP:1883 */
-```
+### 现在是怎么发的
 
-- ESP32-C3 只支持 **2.4GHz** Wi-Fi，5GHz SSID 连不上
-- 公测 broker：`mqtt://broker.emqx.io:1883`（本机 Test-NetConnection 已通）
-- 本地 mosquitto：`mqtt://<PC 局域网 IP>:1883`，需先装 mosquitto 并允许 1883 入站
-- 平台 TLS：`mqtts://<host>:8883` + CA 证书 + 一机一密（`BOARD_MQTT_USERNAME/PASSWORD`），后续补
+网络不是常连的。以前试过一直挂着 Wi-Fi + HTTP 轮询，一天下来 60mAh，电池扛不住；改成按需开窗之后一天 4mAh 左右（心跳 10 分钟一次）。流程是 `main/services/wifi_manager.c` 管租约和开窗，`main/services/mqtt_report.c` 负责 MQTT，`chair_http.c` 是老的 HTTP 上报。
 
-### 7.3 预期串口日志（联网成功）
-
-```
-I (xxx) wifi: 获取 IP: 192.168.x.x
-I (xxx) time: SNTP 已启动: ntp.aliyun.com（等待同步...）
-I (xxx) mqtt: MQTT 启动: uri=mqtt://broker.emqx.io:1883 dev=SC01-9CCC01612C48
-I (xxx) mqtt: MQTT 已连接（client_id=chair-alarm-SC01-9CCC01612C48）
-I (xxx) mqtt: 已订阅 v1/sc01/SC01-9CCC01612C48/cmd 与 /cfg（QoS1）
-I (xxx) report: [MQTT-TX] v1/sc01/SC01-9CCC01612C48/status {"ts":...,"state":"vacant",...}
-I (xxx) chair_nfc: 【坐下】SIT_DOWN（...）
-I (xxx) report: [MQTT-TX] v1/sc01/SC01-9CCC01612C48/status {... "state":"occupied" ...}
-```
-
-### 7.4 已知限制
-
-- 未接 TLS / 未做一机一密：只够台架连通性验证
-- 下行 `/cmd`、`/cfg` 目前只打印，不做参数应用与 cmd_ack
-- 离线队列是 32 条内存队列（生产要求 ≥1000 条 NVS 环形队列，报警优先）
-- 心跳 `BOARD_MQTT_HEARTBEAT_S=300`，台架上想快点看到可临时改 30
-
-## 6. 蜂鸣器（需求文档 v2.1 / 3.7 节）
-
-| 项 | 值 / 行为 |
-| --- | --- |
-| 引脚 | `BOARD_BUZZER_GPIO` = **GPIO2**，`BOARD_BUZZER_ACTIVE_LOW` = 1 |
-| 模块 | 默认有源（`BOARD_BUZZER_PASSIVE 0`）；无源改 1，走 LEDC 2.7 kHz |
-| 上电 | init 先把脚写成静音电平再设成输出 → 复位不响 |
-| L1 / L2 / L3 | 3 s 一短鸣 / 1.5 s 双短鸣 / 500 ms 响停连续 |
-| 久坐提醒 | 有人且无报警时，每满 10 min 三短鸣（`occupied_total_s` 驱动，掉电重算） |
-| 降频 | 连响 5 min 后改为每 30 s 一短鸣，直到确认/回座 |
-| 刷卡 | `seat_fsm_confirm` → `buzzer_stop()`，≤200 ms 静音（不等 50 ms 节拍） |
-| 试鸣 | BLE `B` 或 `B<毫秒>` → `OK:BUZ`；50..3000 ms |
-| 状态位 | `Q` 状态串第 11 段 `buz`：1=正在鸣叫/试鸣，0=静音 |
-
-实现：`main/services/buzzer.c` 用**独立的 50 ms esp_timer** 推进节奏，不挂在 200 ms 主循环上——
-开 Wi-Fi、OTA、读卡都不会把报警音卡断或拉长。节奏表 `{响 ms, 停 ms, 重复次数}`，
-临界区里只改 `want_on`，GPIO/LEDC 写操作放在临界区外。
-
-## 8. MQTT 事件上报 + 按需 Wi-Fi（通信协议 1 页版 v1.1，2026-11-20）
-
-> 第 7 节是更早的骨架记录（`chair_mqtt.c` 那版没落地），现在以本节为准。
-
-**为什么改**：原来 `chair_http.c` 常连 Wi-Fi 每 60 s 打一次 HTTP，射频 24 h 待机约
-**60 mAh/天**；改成"有东西要发才开网"后约 **4 mAh/天**（心跳 10 min）。HTTP 只留 OTA。
-
-| 项 | 值 |
-| --- | --- |
-| 通道 | MQTT 3.1.1 over **TLS 8883**（`mqtts://`，写 `mqtt://` 直接不开窗口） |
-| Topic | `chair/{org}/{dev}/` 下 `evt`(QoS1) / `hb`(QoS0) / `state`(QoS1 retained + LWT) / `cmd` / `ack` |
-| 身份 | `username=clientId=设备编号`；`password=Base64(HMAC-SHA256(BOARD_DEVICE_SECRET, 设备编号))` |
-| 事件 | payload 里的 `event` / `detail` 都是**中文人话**（"坐下" / "人起身离开，本次坐了 1 分 12 秒"…）；`seq` 仅供去重，`level` 形如 `L2` |
-| 断网 | 事件进 `event_store` 分区（896 KB）的环形队列，**200 条**，满则丢最旧；补发保留原 `ts`，`seq` 掉电保存去重 |
-| 开窗策略 | 报警类立刻开（≤3 s）；普通事件攒 45 s 合并；心跳 600 s；失败 3→6→12→24→48→60 s 退避 |
-| 现场验证 | BLE 命令 `M` → 立刻开一次窗口，回 `OK:MQ`（没配 broker 回 `ERR:OFF`） |
-| 配网扫描 | BLE 命令 `L` → 设备扫一遍 2.4 GHz，回 `OK:LS,<条数>`；再发 `L<序号>` 逐条取 `OK:AP,<序号>,<RSSI>,<是否加密>,<SSID>`（最多 20 条，SSID 按 UTF-8 截断到 40 字节） |
-| `Q` 状态串 | 结构不变（11 段）；`wifi` 段语义改为"**最近一次联网成功**"，因为平时射频是关的 |
-
-**四类消息长相**（2026-11-20 起全部改成人话）：
+- MQTT 3.1.1，走 TLS 8883。
+- Topic 前缀 `chair/{org}/{dev}/`：
+  - `evt`：报警事件，QoS1
+  - `hb`：心跳，QoS0
+  - `state`：在线上报，QoS1 + retained + LWT（遗嘱是一条在线的 state）
+  - `cmd` / `ack`：下行指令和应答
+- 用户名和 clientId 都是设备编号。密码是 `Base64(HMAC-SHA256(BOARD_DEVICE_SECRET, 设备编号))`，也就是拿设备自己的 ID 去做一次 HMAC。
+- 事件 payload 是人话加一段 JSON，人话给后台直接展示用。JSON 大概长这样：
 
 ```json
-// chair/yz2026/5662542512/state   (retained)
-{"设备":"5662542512","时间":"2026-11-20 12:31:07","事件":"状态快照",
- "说明":"正在报警：离座未归，级别 L2，还没人处理","状态":"报警","级别":"L2",
- "报警":"离座未归","待上传":0,"在线":true,"固件":"0.2.8"}
-
-// chair/yz2026/5662542512/evt
-{"设备":"5662542512","时间":"2026-11-20 12:34:19","事件":"报警解除",
- "说明":"护工已到现场刷卡解除报警（这次共 5 分 12 秒）","时长":"5 分 12 秒",
- "状态":"空闲","级别":"L0","序号":9,"时间准":true,"固件":"0.2.8"}
-
-// chair/yz2026/5662542512/hb
-{"设备":"5662542512","时间":"2026-11-20 12:40:00","事件":"心跳",
- "说明":"设备在线，Wi-Fi 信号 -34 dBm，还有 0 条没上传，已连续运行 40 分钟","固件":"0.2.8"}
-
-// chair/yz2026/5662542512/ack
-{"设备":"5662542512","时间":"2026-11-20 12:41:10","事件":"指令回执",
- "指令ID":"abc123","成功":true,"说明":"已执行，状态已重新上报"}
+{"type":"leave_alarm","level":1,"seq":42,"leave_s":180,"time":"2026-12-09T14:32:01+08:00","battery":87,"rssi":-63}
 ```
 
-`time` 是**东八区、已校时**的本地时间；没校到时写「时间未校准」（绝不拿 2026-11-03 的兜底时间去糊弄人）。
+心跳就是 `{"battery":87,"rssi":-63,"uptime":123456}` 这种。时间统一东八区。
 
-**要填的配置**（`main/board/board_config.h`）：
+- 断网的时候不能丢事件：`main/services/mqtt_report.c` 里有个 896KB 的环形事件库（NVS 的 `event_store` 分区，跟主 nvs 分开，免得把配网参数挤掉），能存 200 条，联网窗口打开时按顺序补发。`chair_report.c` 现在只剩设备编号这类静态信息，不上报。
+- 开窗策略：报警立即开（3 秒内发出去）；普通事件攒 45 秒一起发；心跳 600 秒一次；连不上按 3 → 6 → 12 → 24 → 48 → 60 秒退避。
+- 给配网和调试留了 BLE 命令：
+  - `M`：立刻开一次联网窗口，回 `OK:MQ`；失败 `ERR:OFF`
+  - `L`：扫一遍周围 Wi-Fi，回 `OK:LS,<条数>`，最多 20 条；之后 `L<序号>` 逐条取，回 `OK:AP,<序号>,<RSSI>,<加密>,<SSID>`（SSID 截 40 字节）
+  - `Q`：状态串，第 11 段是蜂鸣器状态，wifi 段显示最近一次联网成功的结果
 
-```c
-#define BOARD_MQTT_URI   "mqtts://broker.example.com:8883"   /* 机构自己的 broker */
-#define BOARD_MQTT_ORG   "ORG001"                            /* 机构标识，进 topic 前缀 */
-```
+要让 MQTT 真正工作，得在 `board_config.h` 里填 `BOARD_MQTT_URI` 和 `BOARD_MQTT_ORG`。URI 还是占位符（里面带 `BROKER_HOST` 字样）的时候整个联网逻辑不启动，本地调试正合适。
 
-URI 还是占位符（含 `BROKER_HOST`）时，固件**不会开网**，只把事件攒在本地队列里，
-串口会打一行 `BOARD_MQTT_URI 还是占位符…`——这样台架上不会每 45 s 白开一次网、
-也不会因为 DNS 失败一直抖 BLE。
+### 同一时刻只留一条 TLS（BUG-23）
 
-**实现**：`main/services/mqtt_report.c`（队列/窗口/客户端）+ `wifi_manager.c`
-（驱动只 init 一次，之后纯 `esp_wifi_start/stop`）。
-窗口流程：拿网络租约 → 等 IP → 必要时 NTP 校时 → 连 broker → `state` 快照 →
-补发积压 → 心跳 → 断连 → 归还租约 → 冷却 3 s。
+C3 的堆总共 320KB 左右，一次 TLS 会话 mbedtls 要吃掉约 20KB。OTA 和 MQTT 同时去 setup TLS 会直接返回 `-0x7F00`（MBEDTLS_ERR_SSL_ALLOC_FAILED）。
 
-**网络租约（BUG-22，0.2.8）**：按需 Wi-Fi 有**两个使用者**——MQTT 上报窗口和 OTA
-升级任务。以前 OTA 只判断 `wifi_manager_is_connected()`，正好撞进 MQTT 窗口里通过，
-窗口一关射频下电，HTTPS 的 `getaddrinfo()` 立刻返回 `202`（lwIP `EAI_FAIL`，等于没有
-网卡），版本查询永远失败、远程升级形同废掉。现在改成引用计数：
-`wifi_manager_acquire()` / `wifi_manager_release()`，持有数归零才真正
-`esp_wifi_stop()`。OTA 自己拿租约 → 等 IP（8 s）→ 没校时就校时（≤15 s）→ 查版本 →
-下载（全程保持联网）→ 归还；报警窗口与 OTA 互不打断。串口可看到
-`网络租约：取得/释放（持有 N）`、`OTA 取得网络（租约，持有 1）`。
+现在有三道闸：`chair_http_suspend()`、`wifi_manager_net_busy()`、`disable_auto_reconnect = true`，再加租约互斥——OTA 看到 `lease_count > 0` 就等 60 秒。编译配置里 `CONFIG_MBEDTLS_DYNAMIC_BUFFER=y` 和 `SSL_VARIABLE_BUFFER_LENGTH` 是互斥的，只能开前者。Wi-Fi 静态 RX 缓冲从 10 降到 6，动态 RX 32 → 16，BA 窗口 6 → 4。
 
-**已知代价（已写进验收）**：①后台"在线"= 最近一次心跳成功，判离线要放到 3×心跳；
-②下行指令只在上线窗口送达，要立刻生效的操作走 BLE；③开网瞬间 BLE 广播会抖一下（C3 单射频）。
-### 8.1 同一时刻只允许一条 TLS（BUG-23）
+### 网络租约（BUG-22）
 
-C3 只有约 320 KB 堆，一条 mbedTLS 会话在旧配置下要 16 KB(IN)+4 KB(OUT)+握手上下文 ≈ 20 KB。
-按需 Wi-Fi 上线后 MQTT 窗口和 HTTP 后台任务会同时连，两条会话一起 `mbedtls_ssl_setup()` 就会
-`-0x7F00`（`MBEDTLS_ERR_SSL_ALLOC_FAILED`），结果是上报和 OTA 全部连不上、日志刷屏。
+早先多个模块各自 `esp_wifi_start()`，谁先关谁后关完全乱套。现在统一走 `wifi_manager_acquire()` / `wifi_manager_release()` 引用计数，窗口内其它模块要联网就拿租约，发完还回去，计数归零才真正断链、冷却 3 秒。OTA 等 IP 8 秒、校时等 15 秒，都算在租约里。
 
-现在有三道闸：
+代价说清楚：
 
-1. HTTP 后台任务（worker / poll / flush）在 `chair_http_suspend()` 或被占用
-   （`wifi_manager_net_busy()`，即 MQTT 窗口、OTA 升级期间）时一律不动；
-   状态由窗口尾部 `chair_http_report_now()` 同步发一条，发完顺手把队列里同状态的历史项清掉；
-2. `cfg.network.disable_auto_reconnect = true`：窗口是我们自己开关的，不许 esp-mqtt 在窗口外偷偷重连；
-3. 租约互斥：OTA 见 `wifi_manager_lease_count() > 0` 先等 60 s；MQTT 见别人持租约本窗口不开。
+1. 后台看到“离线”其实是最近一次心跳没成功，判离线靠 3 倍心跳间隔。
+2. 下行指令只在上线窗口里送达，所以远程指令主要还是走 BLE。
+3. 开网那一瞬间 BLE 广播会抖一下。
 
-`sdkconfig` 里 `CONFIG_MBEDTLS_DYNAMIC_BUFFER=y`（TLS 收发缓冲按需分配、用完释放），
-Wi-Fi 静态 RX 10→6、动态 RX 32→16、BA 窗口 6→4，腾出十几 KB。
-注意 `MBEDTLS_DYNAMIC_BUFFER` 与 `MBEDTLS_SSL_VARIABLE_BUFFER_LENGTH` 互斥，只能开一个。
+## 身份和生产配置
 
-窗口日志现在带堆水位，方便以后定位：
-`开网窗口：待发 3 条，心跳未到（空闲堆 41234，最大块 28672）`
+从 v0.3.5 开始板卡多了个小分区 `identity`（`partitions.csv` 里偏移 `0x12000`、大小 `0x1000`、只读）。它其实是个 NVS 分区，namespace 叫 `device`，里面两个 key：`number`（设备编号，纯数字）和 `secret`（上报签名用的密钥）。这两个是生产工具成对写进去的，固件只读，不会从旧配置或者默认值回退；BLE 那边想改身份会直接回 `ERR:IDENTITY`。
+
+配套的生产配置工具在 `production/` 下（`station.py` / `panel.py` / `test_station.py`），打包好的 zip 放在 `production_dist/`，最新是 0.3.5。SW1 两个手势记一下：
+
+- 短按松手：主动呼叫手表（`watch_udp.c` 走 UDP 发 `CA1` 的 type 3，手表点确认后回 ACK）
+- 长按 5 秒：打开配网/配置窗口
+
+`tests/` 下是 SW1 和低功耗相关的测试脚本。版本号看 `version.txt`。
+
+## 一些注意
+
+- `board_config.h` 里有个台架用的 Wi-Fi 热点密码（`BOARD_WIFI_BENCH` 打开时才编译进去），默认是 0，但密码那行还留在源码里。仓库是公开的，介意的话建议换个密码或者干脆删掉。
+- `identity` 分区里 `secret` 是明文存的（NVS 本身没加密），所以烧录工位和二进制要管好，别往外发整片镜像。
+- 改过 `partitions.csv` 之后老固件读不到 identity，产线和固件版本得对得上。
+- NFC 目前只拿 UID，M1 扇区内容没读写；护工卡白名单存在主 NVS 的 `nfcid` 里，存的是哈希不是明文卡号，绑定流程 `binding_flow.c` 还没接。
+- ACD 校准每次开机做一次，换外壳或者椅子附近金属多的话读数会漂，必要时手动重校准。
